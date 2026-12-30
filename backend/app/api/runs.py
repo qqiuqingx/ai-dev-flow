@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Query, Request
+from fastapi.responses import Response
 
 from .common import AppContext, ok
 from ..adapters import git_manager
 from ..db.database import parse_profile_row, parse_repo_row
 from ..db.models import (
     AGENT_STAGES,
+    EXECUTION_MODES,
     JIRA_KEY_RE,
     CreateRunRequest,
     RUN_STATUSES,
@@ -23,6 +26,7 @@ from ..db.serializers import (
     serialize_step,
 )
 from ..errors import conflict, not_found, precondition_failed, validation_error
+from ..engine.report_builder import build_run_markdown
 from ..utils import json_loads, now_iso
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
@@ -67,6 +71,27 @@ def _validate_agent_assignments(ctx: AppContext, provided: Dict[str, str]) -> Di
                 f"Agent Profile {profile_id} 不支持阶段 {stage}", field="stage_agents"
             )
     return resolved
+
+
+def resolve_execution_mode(
+    execution_mode: Optional[str],
+    pause_after_decompose: bool,
+    settings: Dict[str, Any],
+) -> str:
+    if execution_mode is not None:
+        if execution_mode not in EXECUTION_MODES:
+            raise validation_error(
+                f"execution_mode 只能是 {list(EXECUTION_MODES)}",
+                field="execution_mode",
+            )
+        return execution_mode
+    if pause_after_decompose:
+        return "pause_after_decompose"
+    workflow = settings.get("workflow") or {}
+    default_mode = (
+        workflow.get("default_execution_mode") if isinstance(workflow, dict) else None
+    )
+    return default_mode if default_mode in EXECUTION_MODES else "step_by_step"
 
 
 @router.post("")
@@ -146,6 +171,9 @@ async def create_run(body: CreateRunRequest, request: Request):
 
     stage_agents = _validate_agent_assignments(ctx, body.stage_agents or {})
     settings = ctx.db.get_settings()
+    execution_mode = resolve_execution_mode(
+        body.execution_mode, body.pause_after_decompose, settings
+    )
     if body.auto_merge is not None:
         auto_merge = bool(body.auto_merge)
     else:
@@ -165,6 +193,7 @@ async def create_run(body: CreateRunRequest, request: Request):
             "iteration": 1,
             "auto_merge": auto_merge,
             "pause_after_decompose": body.pause_after_decompose,
+            "execution_mode": execution_mode,
             "risk_threshold": body.risk_threshold,
             "stage_agents": stage_agents,
             "input_spec": provisional,
@@ -181,6 +210,7 @@ async def list_runs(
     status: Optional[str] = Query(default=None),
     repo_id: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
+    group_id: Optional[str] = Query(default=None),
     page: int = Query(default=1),
     page_size: int = Query(default=20),
 ):
@@ -199,6 +229,7 @@ async def list_runs(
         statuses=statuses,
         repo_id=repo_id,
         keyword=keyword,
+        group_id=group_id,
         page=page,
         page_size=page_size,
     )
@@ -321,4 +352,47 @@ async def get_diff(
             "summary": diff.get("summary") or {},
             "files": files,
         }
+    )
+
+
+@router.get("/{run_id}/report")
+async def get_run_report(
+    run_id: str,
+    request: Request,
+    format: str = Query(default="markdown"),
+):
+    ctx = AppContext(request)
+    row = ctx.db.get_run(run_id)
+    if row is None:
+        raise not_found("Run 不存在")
+    fmt = (format or "markdown").strip().lower()
+    if fmt not in ("markdown", "json"):
+        raise validation_error("format 只能是 markdown 或 json", field="format")
+    live_diff: Optional[Dict[str, Any]] = None
+    worktree = row.get("worktree_path")
+    if worktree:
+        worktree_path = Path(worktree)
+        if worktree_path.exists():
+            repo_row = ctx.db.get_repo(row["repo_id"])
+            repo = parse_repo_row(repo_row) if repo_row is not None else {}
+            try:
+                live_diff = await asyncio.to_thread(
+                    git_manager.collect_diff,
+                    worktree_path,
+                    row["base_branch"],
+                    row.get("feature_branch"),
+                    repo.get("sensitive_paths") or [],
+                )
+            except Exception:
+                live_diff = None
+    markdown = build_run_markdown(ctx.db, row, live_diff=live_diff)
+    filename = f"{run_id}_report.md"
+    if fmt == "json":
+        return ok({"run_id": run_id, "filename": filename, "markdown": markdown})
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
     )

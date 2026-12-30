@@ -9,6 +9,9 @@ import type { AgentProfile, AgentStage, Settings, SmtpSettings } from "../../api
 import {
   AGENT_STAGES,
   AGENT_STAGE_LABELS,
+  EXECUTION_MODES,
+  EXECUTION_MODE_HINTS,
+  EXECUTION_MODE_LABELS,
   SEVERITY_LABELS,
   SEVERITY_ORDER,
 } from "../../utils/format";
@@ -37,6 +40,8 @@ export function GateSettingsPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [smtpToText, setSmtpToText] = useState("");
   const [noProxyText, setNoProxyText] = useState("");
+  const [globalGuidelines, setGlobalGuidelines] = useState("");
+  const [globalChecklistText, setGlobalChecklistText] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -49,6 +54,10 @@ export function GateSettingsPanel() {
       setProfiles(profileList);
       setSmtpToText((currentSettings.notifications?.smtp?.to ?? []).join("\n"));
       setNoProxyText((currentSettings.jira?.no_proxy_hosts ?? []).join("\n"));
+      setGlobalGuidelines(currentSettings.prompt_templates?.global_guidelines ?? "");
+      setGlobalChecklistText(
+        (currentSettings.prompt_templates?.global_review_checklist ?? []).join("\n"),
+      );
       setError(null);
     } catch (err) {
       setError(describeError(err));
@@ -100,6 +109,14 @@ export function GateSettingsPanel() {
     setSettings((prev) => (prev ? { ...prev, jira: { ...prev.jira, [key]: value } } : prev));
   };
 
+  const updateDefaultExecutionMode = (mode: Settings["workflow"]["default_execution_mode"]) => {
+    setSettings((prev) =>
+      prev
+        ? { ...prev, workflow: { ...prev.workflow, default_execution_mode: mode } }
+        : prev,
+    );
+  };
+
   const handleSave = async () => {
     if (!settings) return;
     setNotice(null);
@@ -128,6 +145,11 @@ export function GateSettingsPanel() {
       delete smtpPayload.password;
     }
     const payload = {
+      workflow: settings.workflow ?? { default_execution_mode: "step_by_step" },
+      prompt_templates: {
+        global_guidelines: globalGuidelines,
+        global_review_checklist: splitLines(globalChecklistText),
+      },
       default_stage_agents: settings.default_stage_agents,
       gate: settings.gate,
       notifications: {
@@ -147,7 +169,11 @@ export function GateSettingsPanel() {
       setSettings(saved);
       setSmtpToText((saved.notifications?.smtp?.to ?? []).join("\n"));
       setNoProxyText((saved.jira?.no_proxy_hosts ?? []).join("\n"));
-      setNotice("全局门禁、通知与 Jira 配置已保存");
+      setGlobalGuidelines(saved.prompt_templates?.global_guidelines ?? "");
+      setGlobalChecklistText(
+        (saved.prompt_templates?.global_review_checklist ?? []).join("\n"),
+      );
+      setNotice("全局执行模式、Prompt 规范、门禁、通知与 Jira 配置已保存");
     } catch (err) {
       setError(describeError(err));
     } finally {
@@ -169,7 +195,7 @@ export function GateSettingsPanel() {
     <div className="settings-panel">
       <div className="panel-toolbar">
         <div className="muted small">
-          全局门禁阈值、默认阶段 Agent、通知渠道与 Jira 只读拉取配置
+          全局默认执行模式、门禁阈值、默认阶段 Agent、通知渠道与 Jira 只读拉取配置
         </div>
         <div className="panel-toolbar-actions">
           <button
@@ -239,6 +265,77 @@ export function GateSettingsPanel() {
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-header">
+              <h3>
+                <IconSettings size={16} /> 默认执行模式
+              </h3>
+              <span className="muted small">新建任务未显式指定时使用</span>
+            </div>
+            <div className="card-body">
+              <div className="field">
+                <label>默认执行模式（workflow.default_execution_mode）</label>
+                <select
+                  value={settings.workflow?.default_execution_mode ?? "step_by_step"}
+                  onChange={(event) =>
+                    updateDefaultExecutionMode(
+                      event.target.value as Settings["workflow"]["default_execution_mode"],
+                    )
+                  }
+                >
+                  {EXECUTION_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {EXECUTION_MODE_LABELS[mode]}（{mode}）
+                    </option>
+                  ))}
+                </select>
+                <p className="hint">
+                  {
+                    EXECUTION_MODE_HINTS[
+                      settings.workflow?.default_execution_mode ?? "step_by_step"
+                    ]
+                  }
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-header">
+              <h3>
+                <IconSettings size={16} /> 全局研发规范与审查 Checklist
+              </h3>
+              <span className="muted small">prompt_templates · 对所有仓库生效并叠加仓库级配置</span>
+            </div>
+            <div className="card-body">
+              <div className="field">
+                <label>全局研发规范（global_guidelines）</label>
+                <textarea
+                  rows={4}
+                  value={globalGuidelines}
+                  placeholder="如：所有接口变更必须保持向后兼容；涉及数据源路由需显式声明；异步任务需传递 MDC 上下文"
+                  onChange={(event) => setGlobalGuidelines(event.target.value)}
+                />
+                <p className="hint">
+                  注入拆解、实现与审查 Prompt；与仓库级 repo_guidelines 合并使用。
+                </p>
+              </div>
+              <div className="field">
+                <label>全局审查 Checklist（每行一条）</label>
+                <textarea
+                  rows={4}
+                  className="mono"
+                  value={globalChecklistText}
+                  placeholder={"多库数据源路由核对\nDDL 变更核对\n异步任务 ThreadLocal/MDC 日志上下文核对"}
+                  onChange={(event) => setGlobalChecklistText(event.target.value)}
+                />
+                <p className="hint">
+                  审查 Agent 需逐项核对并在 review.checklist_results 中输出 pass/warn/fail/na。
+                </p>
               </div>
             </div>
           </section>

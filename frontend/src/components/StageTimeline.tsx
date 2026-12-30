@@ -12,6 +12,7 @@ import {
   IconAlert,
   IconCheck,
   IconClock,
+  IconPlay,
   IconRotate,
   IconSpinner,
   IconStop,
@@ -24,6 +25,8 @@ interface StageTimelineProps {
   selectedStepId: string | null;
   onSelectStep: (step: StepSummary) => void;
   onRequestRetry: (step: StepSummary) => void;
+  onProceedNext?: () => void | Promise<void>;
+  advancingNext?: boolean;
 }
 
 function StepStatusIcon({ status }: { status?: string }) {
@@ -75,6 +78,8 @@ export function StageTimeline({
   selectedStepId,
   onSelectStep,
   onRequestRetry,
+  onProceedNext,
+  advancingNext = false,
 }: StageTimelineProps) {
   const latestByStage = findLatestSteps(run.steps, iteration);
   const canRetry = canRetryRun(run.status);
@@ -98,6 +103,10 @@ export function StageTimeline({
           const step = currentIterationStep ?? carried;
           const status = step?.status;
           const isCurrent = run.current_stage === stage && run.status === "RUNNING";
+          const isNext =
+            run.status === "WAITING_NEXT_STEP" &&
+            run.next_stage === stage &&
+            iteration === run.iteration;
           const isSelected = Boolean(step && selectedStepId === step.id);
           return (
             <div className="pipeline-item" key={stage}>
@@ -106,7 +115,9 @@ export function StageTimeline({
                 tabIndex={step ? 0 : undefined}
                 className={`stage-card status-${status ?? "none"} ${
                   isCurrent ? "is-current" : ""
-                } ${isSelected ? "is-selected" : ""} ${carried ? "is-carried" : ""}`}
+                } ${isNext ? "is-next" : ""} ${
+                  isSelected ? "is-selected" : ""
+                } ${carried ? "is-carried" : ""}`}
                 onClick={() => {
                   if (step) onSelectStep(step);
                 }}
@@ -154,25 +165,45 @@ export function StageTimeline({
                     </>
                   ) : (
                     <div className="stage-empty">
-                      {iteration > 1 && (stage === "fetch_input" || stage === "decompose")
-                        ? "本轮未执行"
-                        : "尚未执行"}
+                      {isNext
+                        ? "待人工确认后启动"
+                        : iteration > 1 && (stage === "fetch_input" || stage === "decompose")
+                          ? "本轮未执行"
+                          : "尚未执行"}
                     </div>
+                  )}
+                  {isNext && step && (
+                    <div className="next-stage-note">下一阶段待启动</div>
                   )}
                 </div>
                 <div className="stage-card-foot">
                   <span className="stage-short">{STAGE_SHORT[stage]}</span>
-                  {step && canRetry && (
+                  {isNext && onProceedNext ? (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-xs retry-btn"
+                      className="btn btn-primary btn-xs start-next-btn"
+                      disabled={advancingNext}
                       onClick={(event) => {
                         event.stopPropagation();
-                        onRequestRetry(step);
+                        void onProceedNext();
                       }}
                     >
-                      <IconRotate size={12} /> 重跑 / 换 Agent
+                      <IconPlay size={12} /> 开始此步
                     </button>
+                  ) : (
+                    step &&
+                    canRetry && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs retry-btn"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onRequestRetry(step);
+                        }}
+                      >
+                        <IconRotate size={12} /> 重跑 / 换 Agent
+                      </button>
+                    )
                   )}
                 </div>
               </div>

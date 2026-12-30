@@ -6,6 +6,8 @@ import {
   describeError,
   getRun,
   listProfiles,
+  proceedNext,
+  runReportUrl,
 } from "../api/client";
 import type {
   AgentProfile,
@@ -20,7 +22,9 @@ import {
   IconAlert,
   IconArrowLeft,
   IconCheck,
+  IconDownload,
   IconFile,
+  IconLayers,
   IconShield,
   IconSpinner,
   IconStop,
@@ -31,9 +35,11 @@ import { LogTerminal } from "../components/LogTerminal";
 import { ReviewGateTab } from "../components/ReviewGateTab";
 import { StageTimeline } from "../components/StageTimeline";
 import { StatusBadge } from "../components/StatusBadge";
+import { StepAdvanceBar } from "../components/StepAdvanceBar";
 import { StepRetryModal } from "../components/StepRetryModal";
 import {
   canCancelStatus,
+  executionModeLabel,
   formatDateTime,
   formatDuration,
   maxIteration,
@@ -61,6 +67,7 @@ export function RunDetailPage() {
   const [retryTarget, setRetryTarget] = useState<StepSummary | null>(null);
   const [canceling, setCanceling] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const [proceeding, setProceeding] = useState(false);
   const [headerFeedback, setHeaderFeedback] = useState<HeaderFeedback | null>(null);
 
   const lastRunIterationRef = useRef<number | null>(null);
@@ -93,6 +100,7 @@ export function RunDetailPage() {
     setSelectedStepId(null);
     setRetryTarget(null);
     setHeaderFeedback(null);
+    setProceeding(false);
     lastRunIterationRef.current = null;
     userPickedStepRef.current = false;
     void loadRun(false);
@@ -179,6 +187,35 @@ export function RunDetailPage() {
     }
   };
 
+  const handleQuickProceedNext = async () => {
+    if (!run || proceeding) return;
+    setHeaderFeedback(null);
+    setProceeding(true);
+    try {
+      await proceedNext(run.id);
+      userPickedStepRef.current = false;
+      setSelectedStepId(null);
+      setSelectedIteration(run.iteration);
+      setActiveTab("logs");
+      setHeaderFeedback({ kind: "success", message: "已启动下一步" });
+      await refreshRun();
+    } catch (err) {
+      setHeaderFeedback({ kind: "error", message: describeError(err) });
+    } finally {
+      setProceeding(false);
+    }
+  };
+
+  const handleDownloadReport = () => {
+    if (!run) return;
+    const link = document.createElement("a");
+    link.href = runReportUrl(run.id, "markdown");
+    link.download = `${run.id}_report.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
   const handleCleanupWorktree = async () => {
     if (!run) return;
     setHeaderFeedback(null);
@@ -220,6 +257,7 @@ export function RunDetailPage() {
   }
 
   const showDecisionBar = run.status === "WAITING_HUMAN" || run.status === "AUTO_PASSED";
+  const showStepAdvance = run.status === "WAITING_NEXT_STEP" && Boolean(run.next_stage);
   const canCleanup =
     run.status !== "RUNNING" && run.status !== "QUEUED" && Boolean(run.worktree_path);
 
@@ -284,6 +322,10 @@ export function RunDetailPage() {
                 )}
               </div>
               <div className="run-meta-item">
+                <span>执行模式</span>
+                <strong>{executionModeLabel(run.execution_mode)}</strong>
+              </div>
+              <div className="run-meta-item">
                 <span>自动合并</span>
                 <strong>{run.auto_merge ? "开启" : "关闭"}</strong>
               </div>
@@ -320,6 +362,15 @@ export function RunDetailPage() {
                 ))}
               </select>
             </label>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleDownloadReport}
+              title="下载包含需求、拆解、Diff、验证、审查、门禁与人工记录的 Markdown 归档报告"
+            >
+              <IconDownload size={14} />
+              导出归档报告
+            </button>
             {canCancelStatus(run.status) && (
               <button
                 type="button"
@@ -344,6 +395,35 @@ export function RunDetailPage() {
             )}
           </div>
         </div>
+
+        {run.group && (
+          <div className="run-group-banner">
+            <div className="run-group-banner-title">
+              <span className="group-banner-icon">
+                <IconLayers size={15} />
+              </span>
+              <span>
+                所属跨仓任务组：<strong>{run.group.title}</strong>
+              </span>
+              <code>{run.group.id}</code>
+            </div>
+            <div className="group-sibling-tags">
+              {run.group.runs.map((sibling) => (
+                <Link
+                  key={sibling.id}
+                  to={`/runs/${encodeURIComponent(sibling.id)}`}
+                  className={`group-sibling-tag ${
+                    sibling.id === run.id ? "current" : ""
+                  }`}
+                  title={`${sibling.id} · ${sibling.status}`}
+                >
+                  <span className="mono">{sibling.repo_id}</span>
+                  <StatusBadge status={sibling.status} compact showDot={false} />
+                </Link>
+              ))}
+            </div>
+          </div>
+        )}
 
         {run.error_message && (
           <div className="alert alert-error">
@@ -379,9 +459,15 @@ export function RunDetailPage() {
             selectedStepId={selectedStepId}
             onSelectStep={handleSelectStep}
             onRequestRetry={(step) => setRetryTarget(step)}
+            onProceedNext={showStepAdvance ? handleQuickProceedNext : undefined}
+            advancingNext={proceeding}
           />
         </div>
       </section>
+
+      {showStepAdvance && (
+        <StepAdvanceBar run={run} profiles={profiles} onUpdated={refreshRun} />
+      )}
 
       {showDecisionBar && (
         <HumanDecisionBar run={run} profiles={profiles} onUpdated={refreshRun} />

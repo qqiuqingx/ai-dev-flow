@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from .database import parse_profile_row, parse_repo_row
+from .models import STAGES
 from ..utils import json_loads, mask_secrets
 
 
@@ -32,6 +33,19 @@ def compute_duration_ms(row: Dict[str, Any]) -> Optional[int]:
     return max(0, int(delta.total_seconds() * 1000))
 
 
+def compute_next_stage(row: Dict[str, Any]) -> Optional[str]:
+    status = row.get("status")
+    if status not in ("WAITING_NEXT_STEP", "WAITING_DECOMPOSE_CONFIRM"):
+        return None
+    current = row.get("current_stage")
+    if current not in STAGES:
+        return None
+    index = STAGES.index(current)
+    if index >= len(STAGES) - 1:
+        return None
+    return STAGES[index + 1]
+
+
 def serialize_run_summary(row: Dict[str, Any]) -> Dict[str, Any]:
     stage_agents = json_loads(row.get("stage_agents_json"), {}) or {}
     return {
@@ -44,6 +58,9 @@ def serialize_run_summary(row: Dict[str, Any]) -> Dict[str, Any]:
         "feature_branch": row.get("feature_branch"),
         "status": row["status"],
         "current_stage": row.get("current_stage"),
+        "execution_mode": row.get("execution_mode") or "auto",
+        "group_id": row.get("group_id"),
+        "next_stage": compute_next_stage(row),
         "iteration": int(row.get("iteration") or 1),
         "risk_score": row.get("risk_score"),
         "stage_agents": stage_agents,
@@ -94,6 +111,28 @@ def serialize_run_detail(
         parsed = json_loads(gate_step.get("output_json"), None)
         latest_gate = parsed if isinstance(parsed, dict) else None
     input_spec = json_loads(row.get("input_spec_json"), None)
+    group_obj = None
+    group_id = row.get("group_id")
+    if group_id:
+        group_row = db.get_run_group(group_id)
+        if group_row is not None:
+            siblings = db.list_runs_by_group(group_id)
+            group_obj = {
+                "id": group_row["id"],
+                "title": group_row["title"],
+                "source_type": group_row.get("source_type"),
+                "source_key": group_row.get("source_key"),
+                "runs": [
+                    {
+                        "id": item["id"],
+                        "repo_id": item["repo_id"],
+                        "status": item["status"],
+                        "current_stage": item.get("current_stage"),
+                        "risk_score": item.get("risk_score"),
+                    }
+                    for item in siblings
+                ],
+            }
     data.update(
         {
             "worktree_path": row.get("worktree_path"),
@@ -104,10 +143,60 @@ def serialize_run_detail(
             "steps": steps,
             "human_actions": actions,
             "latest_gate": latest_gate,
+            "group": group_obj,
             "error_message": row.get("error_message"),
         }
     )
     return data
+
+
+def serialize_run_group(db: Any, group_row: Dict[str, Any]) -> Dict[str, Any]:
+    runs_rows = db.list_runs_by_group(group_row["id"])
+    runs = [serialize_run_summary(item) for item in runs_rows]
+    statuses = [item["status"] for item in runs]
+    total = len(statuses)
+    running = sum(1 for status in statuses if status in ("QUEUED", "RUNNING"))
+    waiting = sum(
+        1
+        for status in statuses
+        if status in ("WAITING_DECOMPOSE_CONFIRM", "WAITING_NEXT_STEP", "WAITING_HUMAN")
+    )
+    merged = sum(1 for status in statuses if status == "MERGED")
+    failed = sum(1 for status in statuses if status == "FAILED")
+    completed = sum(1 for status in statuses if status in ("MERGED", "AUTO_PASSED"))
+    if total == 0:
+        overall_status = "EMPTY"
+    elif running > 0:
+        overall_status = "RUNNING"
+    elif waiting > 0:
+        overall_status = "WAITING"
+    elif merged == total:
+        overall_status = "MERGED"
+    elif completed == total:
+        overall_status = "COMPLETED"
+    elif failed == total:
+        overall_status = "FAILED"
+    else:
+        overall_status = "PARTIAL"
+    return {
+        "id": group_row["id"],
+        "title": group_row["title"],
+        "source_type": group_row["source_type"],
+        "source_key": group_row.get("source_key"),
+        "description": group_row.get("description"),
+        "created_at": group_row.get("created_at"),
+        "updated_at": group_row.get("updated_at"),
+        "runs": runs,
+        "summary": {
+            "total": total,
+            "running": running,
+            "waiting": waiting,
+            "merged": merged,
+            "failed": failed,
+            "completed": completed,
+            "overall_status": overall_status,
+        },
+    }
 
 
 def serialize_profile(row: Dict[str, Any], include_updated_at: bool = True) -> Dict[str, Any]:

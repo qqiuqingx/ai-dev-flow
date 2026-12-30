@@ -27,6 +27,20 @@ def main():
     iteration = int(iteration_raw) if iteration_raw.isdigit() else 1
     workspace = Path(os.environ.get("AI_DEV_FLOW_WORKSPACE") or os.getcwd())
 
+    capture_path = os.environ.get("MOCK_CAPTURE_PROMPT_FILE") or ""
+    if capture_path:
+        try:
+            with open(capture_path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {"stage": stage, "iteration": iteration, "prompt": prompt},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass
+
     sleep_raw = os.environ.get("MOCK_SLEEP_SEC") or ""
     sleep_stage = os.environ.get("MOCK_SLEEP_STAGE") or "implement"
     if sleep_raw:
@@ -45,6 +59,8 @@ def main():
 
     if stage == "decompose":
         print("decompose: analyzing requirement", flush=True)
+        if "附加指令：" in prompt:
+            print("extra_instruction received", flush=True)
         if os.environ.get("MOCK_BAD_DECOMPOSE_ONCE") == "1" and "FORMAT_REPAIR: true" not in prompt:
             print("```json", flush=True)
             print('{"summary": broken json', flush=True)
@@ -122,6 +138,8 @@ def main():
 
     if stage == "review":
         print("review: inspecting diff", flush=True)
+        if "附加指令：" in prompt:
+            print("extra_instruction received", flush=True)
         always_pass = os.environ.get("MOCK_ALWAYS_PASS") == "1"
         passed = always_pass or iteration >= 2
         risk_raw = os.environ.get("MOCK_RISK_SCORE") or ""
@@ -149,6 +167,11 @@ def main():
             "test_gaps": [],
             "recommendation": "approve_or_human" if passed else "human_review",
         }
+        if os.environ.get("MOCK_CHECKLIST_RESULTS") == "1":
+            report["checklist_results"] = [
+                {"item": "核对项 A", "status": "pass", "note": "已确认"},
+                {"item": "核对项 B", "status": "WARN", "note": "建议补充"},
+            ]
         print("```json", flush=True)
         print(json.dumps(report, ensure_ascii=False), flush=True)
         print("```", flush=True)

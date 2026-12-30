@@ -93,17 +93,24 @@ export function LogTerminal({
   const [connection, setConnection] = useState<ConnectionState>("idle");
   const [finalStatus, setFinalStatus] = useState<string | null>(null);
   const [streamFilter, setStreamFilter] = useState<"all" | StreamType>("all");
+  const [levelFilter, setLevelFilter] = useState<"all" | "info" | "warning" | "error">(
+    "all",
+  );
   const [keywordInput, setKeywordInput] = useState("");
+  const [currentMatch, setCurrentMatch] = useState(0);
   const [autoScroll, setAutoScroll] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
 
   const lastSeqRef = useRef(0);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   useEffect(() => {
     setLines([]);
     setError(null);
     setFinalStatus(null);
+    setCurrentMatch(0);
+    lineRefs.current.clear();
     lastSeqRef.current = 0;
     setLoading(false);
     if (!stepId || !stepStatus || !step) {
@@ -211,20 +218,82 @@ export function LogTerminal({
     };
   }, [runId, stepId, stepStatus, reloadKey]);
 
+  const baseLines = useMemo(
+    () =>
+      lines.filter((line) => {
+        if (streamFilter !== "all" && line.stream !== streamFilter) return false;
+        if (
+          levelFilter !== "all" &&
+          (line.level || "info").toLowerCase() !== levelFilter
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [lines, streamFilter, levelFilter],
+  );
+
+  const trimmedKeyword = keywordInput.trim().toLowerCase();
+
+  const matches = useMemo(() => {
+    if (!trimmedKeyword) return [] as { seq: number; index: number }[];
+    const hits: { seq: number; index: number }[] = [];
+    for (const line of baseLines) {
+      const lower = line.text.toLowerCase();
+      let cursor = 0;
+      let occurrence = 0;
+      let position = lower.indexOf(trimmedKeyword, cursor);
+      while (position !== -1) {
+        occurrence += 1;
+        hits.push({ seq: line.seq, index: occurrence });
+        cursor = position + trimmedKeyword.length;
+        position = lower.indexOf(trimmedKeyword, cursor);
+      }
+    }
+    return hits;
+  }, [baseLines, trimmedKeyword]);
+
   const filteredLines = useMemo(() => {
-    const trimmed = keywordInput.trim().toLowerCase();
-    return lines.filter((line) => {
-      if (streamFilter !== "all" && line.stream !== streamFilter) return false;
-      if (trimmed && !line.text.toLowerCase().includes(trimmed)) return false;
-      return true;
-    });
-  }, [lines, streamFilter, keywordInput]);
+    if (!trimmedKeyword) return baseLines;
+    return baseLines.filter((line) =>
+      line.text.toLowerCase().includes(trimmedKeyword),
+    );
+  }, [baseLines, trimmedKeyword]);
+
+  useEffect(() => {
+    if (matches.length === 0) {
+      if (currentMatch !== 0) setCurrentMatch(0);
+    } else if (currentMatch >= matches.length) {
+      setCurrentMatch(matches.length - 1);
+    }
+  }, [matches.length, currentMatch]);
+
+  const safeMatchIndex =
+    matches.length === 0 ? 0 : Math.min(currentMatch, matches.length - 1);
+  const focusedSeq =
+    trimmedKeyword && matches.length > 0 ? matches[safeMatchIndex]?.seq ?? null : null;
 
   useEffect(() => {
     if (autoScroll && bodyRef.current) {
       bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
     }
   }, [filteredLines, autoScroll]);
+
+  useEffect(() => {
+    if (focusedSeq === null) return;
+    const element = lineRefs.current.get(focusedSeq);
+    if (element) {
+      element.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [focusedSeq]);
+
+  const jumpMatch = (delta: number) => {
+    if (matches.length === 0) return;
+    setAutoScroll(false);
+    setCurrentMatch(
+      (prev) => (Math.min(prev, matches.length - 1) + delta + matches.length) % matches.length,
+    );
+  };
 
   const handleDownload = () => {
     if (!step) return;
@@ -274,9 +343,10 @@ export function LogTerminal({
         <div className="log-toolbar-group">
           <select
             value={streamFilter}
-            onChange={(event) =>
-              setStreamFilter(event.target.value as "all" | StreamType)
-            }
+            onChange={(event) => {
+              setStreamFilter(event.target.value as "all" | StreamType);
+              setCurrentMatch(0);
+            }}
             aria-label="日志流过滤"
           >
             <option value="all">全部流</option>
@@ -284,13 +354,54 @@ export function LogTerminal({
             <option value="stderr">stderr</option>
             <option value="system">system</option>
           </select>
+          <select
+            value={levelFilter}
+            onChange={(event) => {
+              setLevelFilter(
+                event.target.value as "all" | "info" | "warning" | "error",
+              );
+              setCurrentMatch(0);
+            }}
+            aria-label="日志级别过滤"
+          >
+            <option value="all">全部级别</option>
+            <option value="info">info</option>
+            <option value="warning">warning</option>
+            <option value="error">error</option>
+          </select>
           <input
             type="text"
             className="log-keyword-input"
             value={keywordInput}
             placeholder="关键字过滤 / 高亮"
-            onChange={(event) => setKeywordInput(event.target.value)}
+            onChange={(event) => {
+              setKeywordInput(event.target.value);
+              setCurrentMatch(0);
+            }}
           />
+          {trimmedKeyword && (
+            <div className="log-match-nav">
+              <span className="log-match-count">
+                第 {matches.length > 0 ? safeMatchIndex + 1 : 0} / {matches.length} 处
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs btn-on-dark"
+                onClick={() => jumpMatch(-1)}
+                disabled={matches.length === 0}
+              >
+                上一处
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs btn-on-dark"
+                onClick={() => jumpMatch(1)}
+                disabled={matches.length === 0}
+              >
+                下一处
+              </button>
+            </div>
+          )}
           <label className="checkbox-inline">
             <input
               type="checkbox"
@@ -347,7 +458,13 @@ export function LogTerminal({
         {filteredLines.map((line) => (
           <div
             key={line.seq}
-            className={`log-line stream-${line.stream} level-${line.level}`}
+            ref={(element) => {
+              if (element) lineRefs.current.set(line.seq, element);
+              else lineRefs.current.delete(line.seq);
+            }}
+            className={`log-line stream-${line.stream} level-${line.level} ${
+              focusedSeq === line.seq ? "is-focused-match" : ""
+            }`}
           >
             <span className="log-seq">{line.seq}</span>
             <span className="log-ts">{formatClock(line.ts)}</span>

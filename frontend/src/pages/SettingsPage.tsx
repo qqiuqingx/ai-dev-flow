@@ -15,7 +15,7 @@ export function SettingsPage() {
         <div>
           <h1>系统配置</h1>
           <p className="muted">
-            管理 Agent Profile、目标仓库与全局门禁 / 通知 / Jira 配置
+            管理 Agent Profile、目标仓库与全局执行模式 / 门禁 / 通知 / Jira 配置
           </p>
         </div>
       </div>

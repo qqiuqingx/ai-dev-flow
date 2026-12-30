@@ -1,5 +1,6 @@
 import type {
   AgentStage,
+  ExecutionMode,
   RunStage,
   RunStatus,
   StepStatus,
@@ -51,6 +52,7 @@ export const STATUS_LABELS: Record<RunStatus, string> = {
   QUEUED: "排队中",
   RUNNING: "运行中",
   WAITING_DECOMPOSE_CONFIRM: "待确认拆解",
+  WAITING_NEXT_STEP: "等待下一步",
   WAITING_HUMAN: "待人工介入",
   AUTO_PASSED: "自动通过",
   MERGED: "已合并",
@@ -73,7 +75,26 @@ export const ACTION_LABELS: Record<string, string> = {
   approve_merge: "批准合并",
   request_changes: "打回重做",
   reject: "拒绝关闭",
+  proceed_next: "开始下一步",
 };
+
+export const EXECUTION_MODE_LABELS: Record<ExecutionMode, string> = {
+  step_by_step: "逐步手动推进",
+  pause_after_decompose: "仅拆解后暂停",
+  auto: "全程自动",
+};
+
+export const EXECUTION_MODE_HINTS: Record<ExecutionMode, string> = {
+  step_by_step: "自动完成 01 获取需求后暂停；之后每完成一个阶段都等待人工确认再开始下一步",
+  pause_after_decompose: "兼容旧模式：仅在 02 需求拆解完成后暂停，其余阶段自动连续执行",
+  auto: "从 01 获取需求连续执行至 06 门禁判定，中途不暂停",
+};
+
+export const EXECUTION_MODES: ExecutionMode[] = [
+  "step_by_step",
+  "pause_after_decompose",
+  "auto",
+];
 
 export const SEVERITY_ORDER = ["blocker", "high", "medium", "low", "info"];
 
@@ -107,7 +128,14 @@ export function canCancelStatus(status: RunStatus): boolean {
 }
 
 export function canRetryRun(status: RunStatus): boolean {
-  return status !== "RUNNING" && status !== "QUEUED";
+  return (
+    status !== "RUNNING" &&
+    status !== "QUEUED"
+  );
+}
+
+export function executionModeLabel(mode: string | null | undefined): string {
+  return EXECUTION_MODE_LABELS[mode as ExecutionMode] ?? mode ?? "—";
 }
 
 export function formatDuration(ms: number | null | undefined): string {

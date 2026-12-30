@@ -16,7 +16,7 @@ DEFAULT_AGENT_PROFILES: List[Dict[str, Any]] = [
         "adapter_type": "cli",
         "supported_stages": ["decompose", "implement", "review"],
         "config": {
-            "command": ["codex", "exec", "--full-auto"],
+            "command": ["codex", "exec", "--full-auto", "--json"],
             "stdin_mode": "prompt",
             "timeout_sec": 900,
             "env": {},
@@ -29,7 +29,14 @@ DEFAULT_AGENT_PROFILES: List[Dict[str, Any]] = [
         "adapter_type": "cli",
         "supported_stages": ["decompose", "implement", "review"],
         "config": {
-            "command": ["claude", "-p", "--dangerously-skip-permissions"],
+            "command": [
+                "claude",
+                "-p",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
             "stdin_mode": "prompt",
             "timeout_sec": 900,
             "env": {},
@@ -42,7 +49,14 @@ DEFAULT_AGENT_PROFILES: List[Dict[str, Any]] = [
         "adapter_type": "cli",
         "supported_stages": ["decompose", "implement", "review"],
         "config": {
-            "command": ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"],
+            "command": [
+                "agy",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "-p",
+                "{prompt}",
+            ],
             "stdin_mode": "none",
             "timeout_sec": 900,
             "env": {},
@@ -106,6 +120,13 @@ DEFAULT_AGENT_PROFILES: List[Dict[str, Any]] = [
 ]
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
+    "workflow": {
+        "default_execution_mode": "step_by_step",
+    },
+    "prompt_templates": {
+        "global_guidelines": "",
+        "global_review_checklist": [],
+    },
     "default_stage_agents": {
         "decompose": "deepseek-api",
         "implement": "codex-cli",
@@ -158,6 +179,8 @@ SCHEMA_STATEMENTS: Tuple[str, ...] = (
         risk_threshold INTEGER,
         auto_merge INTEGER NOT NULL DEFAULT 0,
         pause_after_decompose INTEGER NOT NULL DEFAULT 0,
+        execution_mode TEXT NOT NULL DEFAULT 'auto',
+        group_id TEXT,
         stage_agents_json TEXT NOT NULL,
         input_spec_json TEXT,
         error_message TEXT,
@@ -215,6 +238,19 @@ SCHEMA_STATEMENTS: Tuple[str, ...] = (
         sensitive_paths_json TEXT NOT NULL,
         env_json TEXT NOT NULL,
         timeout_sec INTEGER NOT NULL DEFAULT 600,
+        repo_guidelines TEXT NOT NULL DEFAULT '',
+        review_checklist_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_groups (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        source_key TEXT,
+        description TEXT,
+        created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
     """,
@@ -240,6 +276,8 @@ RUN_UPDATABLE_FIELDS = {
     "risk_threshold",
     "auto_merge",
     "pause_after_decompose",
+    "execution_mode",
+    "group_id",
     "stage_agents_json",
     "input_spec_json",
     "error_message",
@@ -306,8 +344,18 @@ class Database:
                     conn.execute(statement)
                 self._ensure_column(conn, "runs", "risk_threshold", "INTEGER")
                 self._ensure_column(
+                    conn, "runs", "execution_mode", "TEXT NOT NULL DEFAULT 'auto'"
+                )
+                self._ensure_column(
                     conn, "repos", "timeout_sec", "INTEGER NOT NULL DEFAULT 600"
                 )
+                self._ensure_column(
+                    conn, "repos", "repo_guidelines", "TEXT NOT NULL DEFAULT ''"
+                )
+                self._ensure_column(
+                    conn, "repos", "review_checklist_json", "TEXT NOT NULL DEFAULT '[]'"
+                )
+                self._ensure_column(conn, "runs", "group_id", "TEXT")
                 conn.commit()
             finally:
                 conn.close()
@@ -402,6 +450,8 @@ class Database:
             "risk_threshold": data.get("risk_threshold"),
             "auto_merge": 1 if data.get("auto_merge") else 0,
             "pause_after_decompose": 1 if data.get("pause_after_decompose") else 0,
+            "execution_mode": data.get("execution_mode") or "auto",
+            "group_id": data.get("group_id"),
             "stage_agents_json": json_dumps(data.get("stage_agents", {})),
             "input_spec_json": json_dumps(data.get("input_spec")) if data.get("input_spec") else None,
             "error_message": data.get("error_message"),
@@ -442,6 +492,7 @@ class Database:
         keyword: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        group_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses: List[str] = []
         params: List[Any] = []
@@ -452,6 +503,9 @@ class Database:
         if repo_id:
             clauses.append("repo_id = ?")
             params.append(repo_id)
+        if group_id:
+            clauses.append("group_id = ?")
+            params.append(group_id)
         if keyword:
             like = f"%{keyword}%"
             clauses.append("(id LIKE ? OR COALESCE(source_key, '') LIKE ? OR title LIKE ?)")
@@ -467,6 +521,57 @@ class Database:
             tuple(params) + (page_size, offset),
         )
         return rows, total
+
+    # ------------------------------------------------------------------
+    # Run groups（多仓库联动任务组）
+    # ------------------------------------------------------------------
+    def next_group_id(self) -> str:
+        from datetime import datetime
+
+        date_part = datetime.now().strftime("%Y%m%d")
+        prefix = f"grp_{date_part}_"
+        with self._write_lock:
+            rows = self.fetchall(
+                "SELECT id FROM run_groups WHERE id LIKE ?", (prefix + "%",)
+            )
+            max_seq = 0
+            for row in rows:
+                suffix = row["id"][len(prefix):]
+                if suffix.isdigit():
+                    max_seq = max(max_seq, int(suffix))
+            return f"{prefix}{max_seq + 1:03d}"
+
+    def create_run_group(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        ts = now_iso()
+        payload = {
+            "id": data["id"],
+            "title": data["title"],
+            "source_type": data["source_type"],
+            "source_key": data.get("source_key"),
+            "description": data.get("description"),
+            "created_at": data.get("created_at", ts),
+            "updated_at": ts,
+        }
+        columns = ", ".join(payload.keys())
+        placeholders = ", ".join(["?"] * len(payload))
+        self.execute(
+            f"INSERT INTO run_groups ({columns}) VALUES ({placeholders})",
+            tuple(payload.values()),
+        )
+        return self.get_run_group(payload["id"]) or payload
+
+    def get_run_group(self, group_id: str) -> Optional[Dict[str, Any]]:
+        return self.fetchone("SELECT * FROM run_groups WHERE id = ?", (group_id,))
+
+    def list_run_groups(self) -> List[Dict[str, Any]]:
+        return self.fetchall(
+            "SELECT * FROM run_groups ORDER BY created_at DESC, rowid DESC"
+        )
+
+    def list_runs_by_group(self, group_id: str) -> List[Dict[str, Any]]:
+        return self.fetchall(
+            "SELECT * FROM runs WHERE group_id = ? ORDER BY rowid ASC", (group_id,)
+        )
 
     # ------------------------------------------------------------------
     # Steps
@@ -666,8 +771,9 @@ class Database:
             """
             INSERT INTO repos
                 (id, name, local_path, default_base_branch, verify_commands_json,
-                 sensitive_paths_json, env_json, timeout_sec, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 sensitive_paths_json, env_json, timeout_sec, repo_guidelines,
+                 review_checklist_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["id"],
@@ -678,6 +784,8 @@ class Database:
                 json_dumps(data.get("sensitive_paths", [])),
                 json_dumps(data.get("env", {})),
                 int(data.get("timeout_sec", 600)),
+                str(data.get("repo_guidelines") or ""),
+                json_dumps(data.get("review_checklist") or []),
                 ts,
             ),
         )
@@ -696,7 +804,8 @@ class Database:
             UPDATE repos
                SET name = ?, local_path = ?, default_base_branch = ?,
                    verify_commands_json = ?, sensitive_paths_json = ?,
-                   env_json = ?, timeout_sec = ?, updated_at = ?
+                   env_json = ?, timeout_sec = ?, repo_guidelines = ?,
+                   review_checklist_json = ?, updated_at = ?
              WHERE id = ?
             """,
             (
@@ -707,6 +816,8 @@ class Database:
                 json_dumps(data.get("sensitive_paths", [])),
                 json_dumps(data.get("env", {})),
                 int(data.get("timeout_sec", 600)),
+                str(data.get("repo_guidelines") or ""),
+                json_dumps(data.get("review_checklist") or []),
                 ts,
                 repo_id,
             ),
@@ -770,5 +881,7 @@ def parse_repo_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "sensitive_paths": json_loads(row["sensitive_paths_json"], []),
         "env": json_loads(row["env_json"], {}),
         "timeout_sec": int(row.get("timeout_sec") or 600),
+        "repo_guidelines": row.get("repo_guidelines") or "",
+        "review_checklist": json_loads(row.get("review_checklist_json"), []) or [],
         "updated_at": row["updated_at"],
     }

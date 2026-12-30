@@ -295,7 +295,13 @@ class Orchestrator:
 
             if stage == "decompose":
                 fresh = self.db.get_run(run_id) or run
-                if fresh.get("pause_after_decompose") and not self._decompose_confirmed(
+                execution_mode = fresh.get("execution_mode") or "auto"
+                pause_after_decompose = bool(fresh.get("pause_after_decompose"))
+                should_pause_decompose = (
+                    execution_mode in ("step_by_step", "pause_after_decompose")
+                    or pause_after_decompose
+                )
+                if should_pause_decompose and not self._decompose_confirmed(
                     run_id, current_iteration
                 ):
                     self.db.update_run(
@@ -308,6 +314,19 @@ class Orchestrator:
                     )
                     return
             if stage == "gate_eval":
+                return
+            fresh = self.db.get_run(run_id) or run
+            if (fresh.get("execution_mode") or "auto") == "step_by_step":
+                self.db.update_run(
+                    run_id,
+                    status="WAITING_NEXT_STEP",
+                    current_stage=stage,
+                )
+                await self._notify(
+                    run_id,
+                    "WAITING_NEXT_STEP",
+                    f"阶段 {stage} 已完成，等待人工确认推进下一步",
+                )
                 return
 
     def _decompose_confirmed(self, run_id: str, iteration: int) -> bool:
@@ -525,23 +544,80 @@ class Orchestrator:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if stage == "fetch_input":
             return await self._stage_fetch_input(run_id, repo, run, writer, settings)
+        guidelines = self._merged_guidelines(repo, settings)
         if stage == "decompose":
             return await self._stage_decompose(
-                run_id, run, writer, iteration, agent_profile_id, cancel_event, extra_instruction
+                run_id,
+                run,
+                writer,
+                iteration,
+                agent_profile_id,
+                cancel_event,
+                extra_instruction,
+                guidelines=guidelines,
             )
         if stage == "implement":
             return await self._stage_implement(
-                run_id, run, writer, iteration, agent_profile_id, cancel_event, extra_instruction
+                run_id,
+                run,
+                writer,
+                iteration,
+                agent_profile_id,
+                cancel_event,
+                extra_instruction,
+                guidelines=guidelines,
             )
         if stage == "verify_diff":
             return await self._stage_verify_diff(run_id, repo, run, writer, settings, cancel_event)
         if stage == "review":
             return await self._stage_review(
-                run_id, run, writer, iteration, agent_profile_id, cancel_event, extra_instruction
+                run_id,
+                run,
+                writer,
+                iteration,
+                agent_profile_id,
+                cancel_event,
+                extra_instruction,
+                guidelines=guidelines,
+                review_checklist=self._merged_review_checklist(repo, settings),
             )
         if stage == "gate_eval":
             return await self._stage_gate_eval(run_id, repo, run, writer, iteration, settings)
         raise StepFailed(f"未知阶段: {stage}")
+
+    @staticmethod
+    def _merged_guidelines(repo: Dict[str, Any], settings: Dict[str, Any]) -> str:
+        templates = settings.get("prompt_templates")
+        if not isinstance(templates, dict):
+            templates = {}
+        parts: List[str] = []
+        global_text = str(templates.get("global_guidelines") or "").strip()
+        repo_text = str(repo.get("repo_guidelines") or "").strip()
+        if global_text:
+            parts.append(global_text)
+        if repo_text:
+            parts.append(repo_text)
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _merged_review_checklist(
+        repo: Dict[str, Any], settings: Dict[str, Any]
+    ) -> List[str]:
+        templates = settings.get("prompt_templates")
+        if not isinstance(templates, dict):
+            templates = {}
+        items: List[str] = []
+        for source in (
+            templates.get("global_review_checklist") or [],
+            repo.get("review_checklist") or [],
+        ):
+            if not isinstance(source, list):
+                continue
+            for raw in source:
+                item = str(raw or "").strip()
+                if item and item not in items:
+                    items.append(item)
+        return items
 
     async def _stage_fetch_input(
         self,
@@ -725,6 +801,7 @@ class Orchestrator:
         agent_profile_id: Optional[str],
         cancel_event: asyncio.Event,
         extra_instruction: Optional[str],
+        guidelines: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("decompose", agent_profile_id, run)
@@ -733,7 +810,9 @@ class Orchestrator:
         except ValueError as exc:
             raise StepFailed(str(exc))
         requirement = json_loads(run.get("input_spec_json"), {}) or {}
-        prompt = build_decompose_prompt(requirement, iteration, extra_instruction)
+        prompt = build_decompose_prompt(
+            requirement, iteration, extra_instruction, guidelines=guidelines
+        )
         timeout_sec = self._profile_timeout(profile, 900)
         writer.write("system", f"使用 Agent Profile: {profile_id} (adapter={profile['adapter_type']})", "info")
         data, result = await self._run_structured_agent(
@@ -766,6 +845,7 @@ class Orchestrator:
         agent_profile_id: Optional[str],
         cancel_event: asyncio.Event,
         extra_instruction: Optional[str],
+        guidelines: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("implement", agent_profile_id, run)
@@ -796,6 +876,7 @@ class Orchestrator:
             previous_review=previous_review,
             human_comments=human_comments,
             extra_instruction=extra_instruction,
+            guidelines=guidelines,
         )
         timeout_sec = self._profile_timeout(profile, 900)
         writer.write("system", f"使用 Agent Profile: {profile_id} (adapter={profile['adapter_type']})", "info")
@@ -899,6 +980,8 @@ class Orchestrator:
         agent_profile_id: Optional[str],
         cancel_event: asyncio.Event,
         extra_instruction: Optional[str],
+        guidelines: Optional[str] = None,
+        review_checklist: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("review", agent_profile_id, run)
@@ -919,6 +1002,8 @@ class Orchestrator:
             verify_output.get("diff"),
             iteration,
             extra_instruction,
+            guidelines=guidelines,
+            review_checklist=review_checklist,
         )
         timeout_sec = self._profile_timeout(profile, 900)
         writer.write("system", f"使用 Agent Profile: {profile_id} (adapter={profile['adapter_type']})", "info")
@@ -1054,6 +1139,9 @@ class Orchestrator:
         edited_decompose: Optional[Dict[str, Any]] = None,
         override_implement_agent: Optional[str] = None,
         merge_strategy: Optional[str] = None,
+        override_agent: Optional[str] = None,
+        extra_instruction: Optional[str] = None,
+        run_remaining_auto: bool = False,
     ) -> Dict[str, Any]:
         run = self.db.get_run(run_id)
         if run is None:
@@ -1067,6 +1155,13 @@ class Orchestrator:
                 raise validation_error("comment 长度不能超过 10000", field="comment")
         elif comment is not None and len(comment) > 10000:
             raise validation_error("comment 长度不能超过 10000", field="comment")
+        if extra_instruction is not None:
+            if len(extra_instruction) > 10000:
+                raise validation_error(
+                    "extra_instruction 长度不能超过 10000", field="extra_instruction"
+                )
+            if not extra_instruction.strip():
+                extra_instruction = None
         strategy = merge_strategy or "no_ff"
         if action == "approve_merge" and strategy not in ("no_ff", "squash"):
             raise validation_error("merge_strategy 只能是 no_ff 或 squash", field="merge_strategy")
@@ -1075,7 +1170,14 @@ class Orchestrator:
             "approve_decompose": ["WAITING_DECOMPOSE_CONFIRM"],
             "approve_merge": ["WAITING_HUMAN", "AUTO_PASSED"],
             "request_changes": ["WAITING_HUMAN", "AUTO_PASSED"],
-            "reject": ["WAITING_DECOMPOSE_CONFIRM", "WAITING_HUMAN", "AUTO_PASSED", "FAILED"],
+            "reject": [
+                "WAITING_DECOMPOSE_CONFIRM",
+                "WAITING_NEXT_STEP",
+                "WAITING_HUMAN",
+                "AUTO_PASSED",
+                "FAILED",
+            ],
+            "proceed_next": ["WAITING_NEXT_STEP"],
         }
         if run["status"] not in allowed_statuses[action]:
             raise conflict(
@@ -1085,11 +1187,21 @@ class Orchestrator:
             )
 
         if action == "approve_decompose":
-            return await self._action_approve_decompose(run, comment, edited_decompose)
+            return await self._action_approve_decompose(
+                run, comment, edited_decompose, run_remaining_auto
+            )
         if action == "approve_merge":
             return await self._action_approve_merge(run, comment, strategy)
         if action == "request_changes":
             return await self._action_request_changes(run, comment or "", override_implement_agent)
+        if action == "proceed_next":
+            return await self._action_proceed_next(
+                run,
+                comment,
+                override_agent,
+                extra_instruction,
+                run_remaining_auto,
+            )
         return await self._action_reject(run, comment)
 
     async def _action_approve_decompose(
@@ -1097,10 +1209,13 @@ class Orchestrator:
         run: Dict[str, Any],
         comment: Optional[str],
         edited_decompose: Optional[Dict[str, Any]],
+        run_remaining_auto: bool = False,
     ) -> Dict[str, Any]:
         run_id = run["id"]
         iteration = int(run["iteration"])
         payload: Dict[str, Any] = {}
+        if run_remaining_auto:
+            payload["run_remaining_auto"] = True
         if edited_decompose is not None:
             from pydantic import ValidationError
 
@@ -1119,13 +1234,109 @@ class Orchestrator:
         self.db.add_human_action(
             run_id, iteration, "approve_decompose", comment, payload or None
         )
-        self.db.update_run(run_id, status="RUNNING", current_stage="implement")
+        updates: Dict[str, Any] = {
+            "status": "RUNNING",
+            "current_stage": "implement",
+            "error_message": None,
+        }
+        if run_remaining_auto:
+            updates["execution_mode"] = "auto"
+            updates["pause_after_decompose"] = 0
+        self.db.update_run(run_id, **updates)
         self.submit(run_id, start_stage="implement", iteration=iteration)
         return {
             "run_id": run_id,
             "status": "RUNNING",
             "iteration": iteration,
             "current_stage": "implement",
+            "run_remaining_auto": bool(run_remaining_auto),
+        }
+
+    async def _action_proceed_next(
+        self,
+        run: Dict[str, Any],
+        comment: Optional[str],
+        override_agent: Optional[str],
+        extra_instruction: Optional[str],
+        run_remaining_auto: bool,
+    ) -> Dict[str, Any]:
+        run_id = run["id"]
+        iteration = int(run["iteration"])
+        current_stage = run.get("current_stage")
+        if current_stage not in STAGES:
+            raise conflict(f"当前阶段 {current_stage} 无法推进")
+        index = STAGES.index(current_stage)
+        if index >= len(STAGES) - 1:
+            raise conflict("当前阶段已是最后阶段，无法继续推进下一步")
+        next_stage = STAGES[index + 1]
+
+        stage_agents = json_loads(run.get("stage_agents_json"), {}) or {}
+        resolved_override: Optional[str] = None
+        if override_agent:
+            if next_stage not in AGENT_STAGES:
+                raise validation_error(
+                    f"阶段 {next_stage} 不支持切换 Agent Profile",
+                    field="override_agent",
+                )
+            row = self.db.get_profile(override_agent)
+            if row is None:
+                raise not_found(f"Agent Profile 不存在: {override_agent}")
+            profile = parse_profile_row(row)
+            if not profile["enabled"]:
+                raise validation_error(
+                    f"Agent Profile 已禁用: {override_agent}", field="override_agent"
+                )
+            if next_stage not in profile["supported_stages"]:
+                raise validation_error(
+                    f"Agent Profile {override_agent} 不支持阶段 {next_stage}",
+                    field="override_agent",
+                )
+            stage_agents[next_stage] = override_agent
+            resolved_override = override_agent
+
+        payload: Dict[str, Any] = {
+            "from_stage": current_stage,
+            "next_stage": next_stage,
+        }
+        if resolved_override:
+            payload["override_agent"] = resolved_override
+        if extra_instruction:
+            payload["extra_instruction"] = extra_instruction
+        if run_remaining_auto:
+            payload["run_remaining_auto"] = True
+        self.db.add_human_action(
+            run_id, iteration, "proceed_next", comment, payload
+        )
+
+        from ..utils import json_dumps
+
+        updates: Dict[str, Any] = {
+            "status": "RUNNING",
+            "current_stage": next_stage,
+            "finished_at": None,
+            "error_message": None,
+        }
+        if resolved_override:
+            updates["stage_agents_json"] = json_dumps(stage_agents)
+        if run_remaining_auto:
+            updates["execution_mode"] = "auto"
+            updates["pause_after_decompose"] = 0
+        self.db.update_run(run_id, **updates)
+        self.submit(
+            run_id,
+            start_stage=next_stage,
+            iteration=iteration,
+            extra_instruction=extra_instruction,
+            agent_override=resolved_override,
+        )
+        return {
+            "run_id": run_id,
+            "status": "RUNNING",
+            "iteration": iteration,
+            "current_stage": next_stage,
+            "next_stage": next_stage,
+            "override_agent": resolved_override,
+            "run_remaining_auto": bool(run_remaining_auto),
         }
 
     async def _action_approve_merge(

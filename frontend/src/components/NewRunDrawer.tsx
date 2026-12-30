@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createRun,
+  createRunGroup,
   describeError,
   fetchJiraIssue,
   fetchMyJiraIssues,
@@ -11,13 +12,21 @@ import {
 import type {
   AgentProfile,
   AgentStage,
+  ExecutionMode,
   MyJiraIssue,
   RequirementSpec,
   RepoConfig,
   RunSummary,
   Settings,
 } from "../api/types";
-import { AGENT_STAGES, AGENT_STAGE_LABELS, formatJsonShort } from "../utils/format";
+import {
+  AGENT_STAGES,
+  AGENT_STAGE_LABELS,
+  EXECUTION_MODES,
+  EXECUTION_MODE_HINTS,
+  EXECUTION_MODE_LABELS,
+  formatJsonShort,
+} from "../utils/format";
 import {
   IconAlert,
   IconChevronRight,
@@ -34,6 +43,12 @@ interface NewRunDrawerProps {
 }
 
 type SourceType = "jira" | "manual";
+type RepoMode = "single" | "multi";
+
+interface MultiRepoSelection {
+  selected: boolean;
+  baseBranch: string;
+}
 
 const JIRA_TYPE_PILLS: Array<{ label: string; value: string }> = [
   { label: "全部未完成", value: "" },
@@ -78,15 +93,19 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
   const [metaLoading, setMetaLoading] = useState(false);
   const [metaError, setMetaError] = useState<string | null>(null);
 
+  const [repoMode, setRepoMode] = useState<RepoMode>("single");
   const [repoId, setRepoId] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
+  const [multiSelections, setMultiSelections] = useState<
+    Record<string, MultiRepoSelection>
+  >({});
   const [stageAgents, setStageAgents] = useState<Record<AgentStage, string>>({
     decompose: "",
     implement: "",
     review: "",
   });
   const [riskThreshold, setRiskThreshold] = useState("");
-  const [pauseAfterDecompose, setPauseAfterDecompose] = useState(false);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("step_by_step");
   const [autoMerge, setAutoMerge] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -104,6 +123,14 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
       setRepos(repoList);
       setProfiles(profileList);
       setSettings(currentSettings);
+      const selections: Record<string, MultiRepoSelection> = {};
+      for (const repo of repoList) {
+        selections[repo.id] = {
+          selected: false,
+          baseBranch: repo.default_base_branch || "",
+        };
+      }
+      setMultiSelections(selections);
       const firstRepo = repoList[0];
       const nextRepoId = firstRepo ? firstRepo.id : "";
       setRepoId(nextRepoId);
@@ -117,6 +144,8 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
         nextAgents[stage] = validPreferred?.id ?? candidates[0]?.id ?? "";
       }
       setStageAgents(nextAgents);
+      const defaultMode = currentSettings.workflow?.default_execution_mode;
+      setExecutionMode(EXECUTION_MODES.includes(defaultMode) ? defaultMode : "step_by_step");
       setAutoMerge(Boolean(currentSettings.gate?.default_auto_merge));
     } catch (error) {
       setMetaError(describeError(error));
@@ -146,7 +175,9 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
     setDescription("");
     setManualKey("");
     setRiskThreshold("");
-    setPauseAfterDecompose(false);
+    setRepoMode("single");
+    setMultiSelections({});
+    setExecutionMode("step_by_step");
     setSubmitError(null);
     void loadMeta();
   }, [open, loadMeta]);
@@ -249,10 +280,59 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
     await handlePreviewJira(issue.source_key);
   };
 
+  const switchRepoMode = (mode: RepoMode) => {
+    setRepoMode(mode);
+    if (mode === "multi" && repoId) {
+      setMultiSelections((prev) => {
+        const existing = prev[repoId];
+        if (existing?.selected) return prev;
+        const repo = repos.find((item) => item.id === repoId);
+        return {
+          ...prev,
+          [repoId]: {
+            selected: true,
+            baseBranch: existing?.baseBranch ?? repo?.default_base_branch ?? "",
+          },
+        };
+      });
+    }
+  };
+
+  const toggleMultiRepo = (repo: RepoConfig, selected: boolean) => {
+    setMultiSelections((prev) => {
+      const existing = prev[repo.id];
+      return {
+        ...prev,
+        [repo.id]: {
+          selected,
+          baseBranch:
+            existing?.baseBranch || repo.default_base_branch || "",
+        },
+      };
+    });
+  };
+
+  const updateMultiBaseBranch = (repoIdValue: string, nextBranch: string) => {
+    setMultiSelections((prev) => ({
+      ...prev,
+      [repoIdValue]: {
+        selected: prev[repoIdValue]?.selected ?? true,
+        baseBranch: nextBranch,
+      },
+    }));
+  };
+
   const handleSubmit = async () => {
     setSubmitError(null);
-    if (!repoId) {
+    const selectedMultiRepos = repos.filter(
+      (repo) => multiSelections[repo.id]?.selected,
+    );
+    if (repoMode === "single" && !repoId) {
       setSubmitError("请选择目标仓库（如列表为空，请先前往“系统配置 → 仓库配置”注册仓库）");
+      return;
+    }
+    if (repoMode === "multi" && selectedMultiRepos.length === 0) {
+      setSubmitError("请至少勾选一个跨仓联动的目标仓库");
       return;
     }
     if (sourceType === "jira" && !jiraKey.trim()) {
@@ -286,20 +366,41 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
     }
     setSubmitting(true);
     try {
-      const payload = {
+      const commonPayload = {
         source_type: sourceType,
         source_key:
           sourceType === "jira" ? jiraKey.trim() : manualKey.trim() || undefined,
         title: title.trim() || undefined,
         description: description.trim() || undefined,
-        repo_id: repoId,
-        base_branch: baseBranch.trim() || undefined,
-        stage_agents: stageAgents,
-        pause_after_decompose: pauseAfterDecompose,
+        execution_mode: executionMode,
+        pause_after_decompose: executionMode === "pause_after_decompose",
         auto_merge: autoMerge,
         risk_threshold: riskValue,
       };
-      const created = await createRun(payload);
+      if (repoMode === "multi") {
+        const group = await createRunGroup({
+          ...commonPayload,
+          repos: selectedMultiRepos.map((repo) => ({
+            repo_id: repo.id,
+            base_branch:
+              (multiSelections[repo.id]?.baseBranch ?? "").trim() || undefined,
+            stage_agents: stageAgents,
+          })),
+        });
+        const firstRun = group.runs[0];
+        if (firstRun) {
+          onCreated(firstRun);
+        } else {
+          onClose();
+        }
+        return;
+      }
+      const created = await createRun({
+        ...commonPayload,
+        repo_id: repoId,
+        base_branch: baseBranch.trim() || undefined,
+        stage_agents: stageAgents,
+      });
       onCreated(created);
     } catch (error) {
       setSubmitError(describeError(error));
@@ -634,30 +735,95 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
 
           <div className="form-section">
             <h4>目标仓库与流水线配置</h4>
-            <div className="field-row">
-              <div className="field">
-                <label>
-                  目标仓库 <span className="required">*</span>
-                </label>
-                <select value={repoId} onChange={(event) => handleRepoChange(event.target.value)}>
-                  {repos.length === 0 && <option value="">暂无已注册仓库</option>}
-                  {repos.map((repo) => (
-                    <option key={repo.id} value={repo.id}>
-                      {repo.name} ({repo.id})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>基准分支</label>
-                <input
-                  type="text"
-                  value={baseBranch}
-                  placeholder={selectedRepo?.default_base_branch ?? "main"}
-                  onChange={(event) => setBaseBranch(event.target.value)}
-                />
-              </div>
+            <div className="segmented repo-mode-switch">
+              <button
+                type="button"
+                className={repoMode === "single" ? "active" : ""}
+                onClick={() => switchRepoMode("single")}
+              >
+                单仓库
+              </button>
+              <button
+                type="button"
+                className={repoMode === "multi" ? "active" : ""}
+                onClick={() => switchRepoMode("multi")}
+              >
+                多仓库联动（跨仓）
+              </button>
             </div>
+            {repoMode === "single" ? (
+              <div className="field-row">
+                <div className="field">
+                  <label>
+                    目标仓库 <span className="required">*</span>
+                  </label>
+                  <select value={repoId} onChange={(event) => handleRepoChange(event.target.value)}>
+                    {repos.length === 0 && <option value="">暂无已注册仓库</option>}
+                    {repos.map((repo) => (
+                      <option key={repo.id} value={repo.id}>
+                        {repo.name} ({repo.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>基准分支</label>
+                  <input
+                    type="text"
+                    value={baseBranch}
+                    placeholder={selectedRepo?.default_base_branch ?? "main"}
+                    onChange={(event) => setBaseBranch(event.target.value)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="multi-repo-box">
+                <p className="hint">
+                  勾选需要联动修改的仓库，并可为每个仓库独立微调基准分支（默认继承该仓库配置）。
+                </p>
+                {repos.length === 0 && (
+                  <div className="muted small">暂无已注册仓库</div>
+                )}
+                {repos.map((repo) => {
+                  const selection = multiSelections[repo.id] ?? {
+                    selected: false,
+                    baseBranch: repo.default_base_branch,
+                  };
+                  return (
+                    <div
+                      key={repo.id}
+                      className={`multi-repo-row ${
+                        selection.selected ? "selected" : ""
+                      }`}
+                    >
+                      <label className="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={selection.selected}
+                          onChange={(event) =>
+                            toggleMultiRepo(repo, event.target.checked)
+                          }
+                        />
+                        <strong>{repo.name}</strong>
+                        <code>{repo.id}</code>
+                      </label>
+                      {selection.selected && (
+                        <input
+                          type="text"
+                          className="multi-repo-branch"
+                          value={selection.baseBranch}
+                          placeholder={`默认 ${repo.default_base_branch}`}
+                          aria-label={`${repo.id} 基准分支`}
+                          onChange={(event) =>
+                            updateMultiBaseBranch(repo.id, event.target.value)
+                          }
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="stage-agent-grid">
               {AGENT_STAGES.map((stage) => (
@@ -698,19 +864,36 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
               />
             </div>
 
+            <div className="field">
+              <label>执行模式</label>
+              <div className="execution-mode-grid">
+                {EXECUTION_MODES.map((mode) => (
+                  <label
+                    key={mode}
+                    className={`execution-mode-option ${
+                      executionMode === mode ? "active" : ""
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="execution-mode"
+                      value={mode}
+                      checked={executionMode === mode}
+                      onChange={() => setExecutionMode(mode)}
+                    />
+                    <span>
+                      <strong>{EXECUTION_MODE_LABELS[mode]}</strong>
+                      <em>{EXECUTION_MODE_HINTS[mode]}</em>
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <p className="hint">
+                默认跟随系统配置（workflow.default_execution_mode），可在此按任务覆盖。
+              </p>
+            </div>
+
             <div className="toggle-list">
-              <label className="toggle-row">
-                <input
-                  type="checkbox"
-                  checked={pauseAfterDecompose}
-                  onChange={(event) => setPauseAfterDecompose(event.target.checked)}
-                />
-                <span className="toggle-track" />
-                <span>
-                  <strong>拆解后暂停确认</strong>
-                  <em>需求拆解完成后暂停，等待人工确认或编辑拆解结果后继续</em>
-                </span>
-              </label>
               <label className="toggle-row">
                 <input
                   type="checkbox"
@@ -745,7 +928,8 @@ export function NewRunDrawer({ open, onClose, onCreated }: NewRunDrawerProps) {
             disabled={submitting || metaLoading}
           >
             {submitting ? <IconSpinner size={14} /> : null}
-            创建并启动 <IconChevronRight size={14} />
+            {repoMode === "multi" ? "创建跨仓任务组" : "创建并启动"}{" "}
+            <IconChevronRight size={14} />
           </button>
         </div>
       </aside>

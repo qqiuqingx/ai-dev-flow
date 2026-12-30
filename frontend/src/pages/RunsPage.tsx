@@ -3,14 +3,16 @@ import { Link } from "react-router-dom";
 import {
   describeError,
   listRepos,
+  listRunGroups,
   listRuns,
 } from "../api/client";
-import type { RepoConfig, RunSummary, RunStatus } from "../api/types";
+import type { RepoConfig, RunGroup, RunSummary, RunStatus } from "../api/types";
 import { StatusBadge } from "../components/StatusBadge";
 import {
   IconAlert,
   IconCheck,
   IconClock,
+  IconLayers,
   IconMerge,
   IconRefresh,
   IconSearch,
@@ -30,6 +32,26 @@ interface FilterState {
   status: string;
   repoId: string;
   keyword: string;
+  groupId: string;
+}
+
+const GROUP_STATUS_LABELS: Record<string, string> = {
+  RUNNING: "进行中",
+  WAITING: "待人工处理",
+  MERGED: "全部已合并",
+  FAILED: "全部失败",
+  COMPLETED: "已完成",
+  PARTIAL: "部分完成",
+  EMPTY: "空任务组",
+};
+
+function groupStatusTone(status: string): string {
+  if (status === "RUNNING") return "tone-blue";
+  if (status === "WAITING" || status === "PARTIAL") return "tone-amber";
+  if (status === "MERGED") return "tone-violet";
+  if (status === "FAILED") return "tone-red";
+  if (status === "COMPLETED") return "tone-green";
+  return "tone-slate";
 }
 
 interface StatsState {
@@ -50,7 +72,11 @@ const EMPTY_STATS: StatsState = {
 
 const STATUS_GROUPS: { value: string; label: string }[] = [
   { value: "QUEUED,RUNNING", label: "运行中 / 排队" },
-  { value: "WAITING_DECOMPOSE_CONFIRM,WAITING_HUMAN", label: "待人工介入" },
+  {
+    value: "WAITING_DECOMPOSE_CONFIRM,WAITING_NEXT_STEP,WAITING_HUMAN",
+    label: "待人工介入",
+  },
+  { value: "WAITING_NEXT_STEP", label: "待人工推进" },
   { value: "AUTO_PASSED", label: "自动通过" },
   { value: "MERGED", label: "已合并" },
   { value: "FAILED", label: "失败" },
@@ -62,6 +88,7 @@ const INDIVIDUAL_STATUSES: { value: RunStatus; label: string }[] = [
   { value: "QUEUED", label: "排队中" },
   { value: "RUNNING", label: "运行中" },
   { value: "WAITING_DECOMPOSE_CONFIRM", label: "待确认拆解" },
+  { value: "WAITING_NEXT_STEP", label: "等待下一步" },
   { value: "WAITING_HUMAN", label: "待人工介入" },
   { value: "AUTO_PASSED", label: "自动通过" },
   { value: "MERGED", label: "已合并" },
@@ -75,6 +102,7 @@ export function RunsPage() {
     status: "",
     repoId: "",
     keyword: "",
+    groupId: "",
   });
   const [keywordInput, setKeywordInput] = useState("");
   const [page, setPage] = useState(1);
@@ -85,6 +113,7 @@ export function RunsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [repos, setRepos] = useState<RepoConfig[]>([]);
+  const [groups, setGroups] = useState<RunGroup[]>([]);
   const [stats, setStats] = useState<StatsState>(EMPTY_STATS);
 
   const requestSeq = useRef(0);
@@ -111,7 +140,7 @@ export function RunsPage() {
       const [running, waiting, autoPassed, merged, failed] = await Promise.all([
         listRuns({ status: "QUEUED,RUNNING", page: 1, page_size: 1 }),
         listRuns({
-          status: "WAITING_DECOMPOSE_CONFIRM,WAITING_HUMAN",
+          status: "WAITING_DECOMPOSE_CONFIRM,WAITING_NEXT_STEP,WAITING_HUMAN",
           page: 1,
           page_size: 1,
         }),
@@ -131,6 +160,15 @@ export function RunsPage() {
     }
   }, []);
 
+  const loadGroups = useCallback(async () => {
+    try {
+      const data = await listRunGroups({ page: 1, page_size: 50 });
+      setGroups(data.items);
+    } catch {
+      // 任务组加载失败不影响主列表
+    }
+  }, []);
+
   const loadRuns = useCallback(
     async (showSpinner: boolean) => {
       const seq = ++requestSeq.current;
@@ -144,6 +182,7 @@ export function RunsPage() {
           status: filters.status || undefined,
           repo_id: filters.repoId || undefined,
           keyword: filters.keyword || undefined,
+          group_id: filters.groupId || undefined,
           page,
           page_size: pageSize,
         });
@@ -161,17 +200,25 @@ export function RunsPage() {
         }
       }
     },
-    [filters.status, filters.repoId, filters.keyword, page, pageSize],
+    [
+      filters.status,
+      filters.repoId,
+      filters.keyword,
+      filters.groupId,
+      page,
+      pageSize,
+    ],
   );
 
   useEffect(() => {
     void loadRuns(true);
     void loadStats();
-  }, [loadRuns, loadStats]);
+    void loadGroups();
+  }, [loadRuns, loadStats, loadGroups]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadRuns(false), loadStats()]);
-  }, [loadRuns, loadStats]);
+    await Promise.all([loadRuns(false), loadStats(), loadGroups()]);
+  }, [loadRuns, loadStats, loadGroups]);
 
   const hasActive = useMemo(
     () =>
@@ -195,6 +242,11 @@ export function RunsPage() {
     setPage(1);
   };
 
+  const applyGroupFilter = (groupId: string) => {
+    setFilters((prev) => ({ ...prev, groupId }));
+    setPage(1);
+  };
+
   const statCards = [
     {
       key: "running",
@@ -208,7 +260,7 @@ export function RunsPage() {
       key: "waiting",
       label: "待人工介入",
       value: stats.waiting,
-      status: "WAITING_DECOMPOSE_CONFIRM,WAITING_HUMAN",
+      status: "WAITING_DECOMPOSE_CONFIRM,WAITING_NEXT_STEP,WAITING_HUMAN",
       tone: "amber",
       icon: <IconAlert size={18} />,
     },
@@ -286,6 +338,89 @@ export function RunsPage() {
         ))}
       </div>
 
+      {groups.length > 0 && (
+        <section className="card groups-section">
+          <div className="card-header">
+            <h3>
+              <IconLayers size={16} /> 跨仓任务组
+            </h3>
+            <span className="muted small">
+              共 {groups.length} 组 · 点击子任务标签可直达详情
+            </span>
+          </div>
+          <div className="card-body group-grid">
+            {groups.map((group) => {
+              const total = group.summary.total || 1;
+              const progress = Math.min(
+                100,
+                Math.round((group.summary.completed / total) * 100),
+              );
+              const activeFilter = filters.groupId === group.id;
+              return (
+                <div
+                  key={group.id}
+                  className={`group-card ${activeFilter ? "active" : ""}`}
+                >
+                  <div className="group-card-head">
+                    <div className="group-card-title">
+                      <strong>{group.title}</strong>
+                      <code>{group.id}</code>
+                    </div>
+                    <span
+                      className={`badge badge-compact ${groupStatusTone(
+                        group.summary.overall_status,
+                      )}`}
+                    >
+                      {GROUP_STATUS_LABELS[group.summary.overall_status] ??
+                        group.summary.overall_status}
+                    </span>
+                  </div>
+                  <div className="muted small">
+                    {group.source_type === "jira" ? `Jira ${group.source_key ?? ""}` : "手动需求"}{" "}
+                    · {group.summary.total} 个仓库
+                  </div>
+                  <div className="group-progress" aria-label="任务组整体进度">
+                    <div
+                      className="group-progress-fill"
+                      style={{ width: `${progress}%` }}
+                    />
+                  </div>
+                  <div className="group-progress-meta muted small">
+                    已完成 {group.summary.completed} / {group.summary.total} · 合并{" "}
+                    {group.summary.merged} · 待人工 {group.summary.waiting} · 失败{" "}
+                    {group.summary.failed}
+                  </div>
+                  <div className="group-children">
+                    {group.runs.map((run) => (
+                      <Link
+                        key={run.id}
+                        to={`/runs/${encodeURIComponent(run.id)}`}
+                        className="group-child-chip"
+                        title={`${run.title} (${run.id})`}
+                      >
+                        <span className="mono">{run.repo_id}</span>
+                        <StatusBadge status={run.status} compact showDot={false} />
+                      </Link>
+                    ))}
+                  </div>
+                  <div className="group-card-actions">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        applyGroupFilter(activeFilter ? "" : group.id)
+                      }
+                    >
+                      {activeFilter ? "取消筛选" : "筛选该组任务"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <div className="card">
         <div className="toolbar">
           <div className="filters">
@@ -329,6 +464,22 @@ export function RunsPage() {
                 ))}
               </select>
             </div>
+            {groups.length > 0 && (
+              <div className="field-inline">
+                <label>任务组</label>
+                <select
+                  value={filters.groupId}
+                  onChange={(event) => applyGroupFilter(event.target.value)}
+                >
+                  <option value="">全部任务组</option>
+                  {groups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.title} ({group.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="field-inline search-field">
               <label>关键字</label>
               <div className="search-input-wrap">
@@ -341,13 +492,17 @@ export function RunsPage() {
                 />
               </div>
             </div>
-            {(filters.status || filters.repoId || filters.keyword || keywordInput) && (
+            {(filters.status ||
+              filters.repoId ||
+              filters.groupId ||
+              filters.keyword ||
+              keywordInput) && (
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => {
                   setKeywordInput("");
-                  setFilters({ status: "", repoId: "", keyword: "" });
+                  setFilters({ status: "", repoId: "", keyword: "", groupId: "" });
                   setPage(1);
                 }}
               >
@@ -418,9 +573,19 @@ export function RunsPage() {
                     )}
                   </td>
                   <td className="title-cell">
-                    <Link to={`/runs/${encodeURIComponent(run.id)}`} className="title-link">
-                      {run.title}
-                    </Link>
+                    <div className="title-cell-inner">
+                      <Link to={`/runs/${encodeURIComponent(run.id)}`} className="title-link">
+                        {run.title}
+                      </Link>
+                      {run.group_id && (
+                        <span
+                          className="badge tone-violet badge-compact"
+                          title={`跨仓任务组 ${run.group_id}`}
+                        >
+                          跨仓
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td>
                     <div className="branch-cell">

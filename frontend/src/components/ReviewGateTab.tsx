@@ -32,6 +32,20 @@ function severityRank(severity: string): number {
   return index === -1 ? SEVERITY_ORDER.length : index;
 }
 
+const CHECKLIST_STATUS_LABELS: Record<string, string> = {
+  pass: "通过",
+  warn: "警告",
+  fail: "未通过",
+  na: "不适用",
+};
+
+const CHECKLIST_STATUS_TONES: Record<string, string> = {
+  pass: "tone-green",
+  warn: "tone-amber",
+  fail: "tone-red",
+  na: "tone-slate",
+};
+
 function RuleValue({ value }: { value: unknown }) {
   if (value === null || value === undefined) return <span className="muted">—</span>;
   return <code className="value-code">{formatJsonShort(value)}</code>;
@@ -278,6 +292,52 @@ export function ReviewGateTab({ run, iteration }: ReviewGateTabProps) {
           </div>
         </div>
       </div>
+
+      {review && (review.checklist_results ?? []).length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3>审查 Checklist 核对结果</h3>
+            <span className="badge tone-slate badge-compact">
+              共 {review.checklist_results?.length ?? 0} 项
+            </span>
+          </div>
+          <div className="card-body">
+            <div className="table-wrap">
+              <table className="gate-table checklist-table">
+                <thead>
+                  <tr>
+                    <th>核对项</th>
+                    <th>状态</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(review.checklist_results ?? []).map((item, index) => {
+                    const status = (item.status || "na").toLowerCase();
+                    return (
+                      <tr key={`${item.item}-${index}`}>
+                        <td>
+                          <strong>{item.item || "（未命名核对项）"}</strong>
+                        </td>
+                        <td>
+                          <span
+                            className={`badge badge-compact ${
+                              CHECKLIST_STATUS_TONES[status] ?? "tone-slate"
+                            }`}
+                          >
+                            {CHECKLIST_STATUS_LABELS[status] ?? status}
+                          </span>
+                        </td>
+                        <td>{item.note || "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <div className="card-header">

@@ -589,6 +589,7 @@ def test_default_auto_merge_setting_and_explicit_override(client, make_git_repo)
             "description": "修改 feature 文件",
             "repo_id": "default-auto-repo",
             "stage_agents": all_stages(),
+            "execution_mode": "auto",
         },
     )
     assert omitted.status_code == 201, omitted.text
@@ -609,6 +610,7 @@ def test_default_auto_merge_setting_and_explicit_override(client, make_git_repo)
             "repo_id": "override-auto-repo",
             "stage_agents": all_stages(),
             "auto_merge": False,
+            "execution_mode": "auto",
         },
     )
     assert explicit.status_code == 201, explicit.text

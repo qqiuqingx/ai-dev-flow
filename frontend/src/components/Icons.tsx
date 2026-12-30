@@ -173,6 +173,12 @@ export const IconFile = (p: IconProps) => (
   </Base>
 );
 
+export const IconChart = (p: IconProps) => (
+  <Base {...p}>
+    <path d="M4 20V10M10 20V4M16 20v-7M21 20H3" />
+  </Base>
+);
+
 export const IconLayers = (p: IconProps) => (
   <Base {...p}>
     <path d="m12 2 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 17l9 5 9-5" />

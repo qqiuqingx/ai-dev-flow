@@ -9,8 +9,11 @@ import type {
   LogsResponse,
   MyJiraIssuesResponse,
   Paginated,
+  QualityAnalytics,
   RepoConfig,
   RequirementSpec,
+  RunGroup,
+  RunGroupCreatePayload,
   RetryStepPayload,
   RetryStepResponse,
   ReviewReport,
@@ -138,6 +141,7 @@ export interface RunListParams {
   status?: string;
   repo_id?: string;
   keyword?: string;
+  group_id?: string;
   page?: number;
   page_size?: number;
 }
@@ -197,6 +201,22 @@ export const submitAction = (runId: string, payload: ActionPayload) =>
     jsonBody(payload),
   );
 
+export interface ProceedNextPayload {
+  override_agent?: string;
+  extra_instruction?: string;
+  run_remaining_auto?: boolean;
+  comment?: string;
+}
+
+export const proceedNext = (
+  runId: string,
+  payload: ProceedNextPayload = {},
+) =>
+  request<Record<string, unknown>>(
+    `/runs/${encodeURIComponent(runId)}/actions`,
+    jsonBody({ action: "proceed_next", ...payload }),
+  );
+
 export const retryStep = (
   runId: string,
   stepId: string,
@@ -233,6 +253,9 @@ export const stepLogStreamUrl = (
   `${API_BASE}/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(
     stepId,
   )}/logs/stream?from_seq=${fromSeq}`;
+
+export const runReportUrl = (runId: string, format: "markdown" | "json" = "markdown") =>
+  `${API_BASE}/runs/${encodeURIComponent(runId)}/report?format=${format}`;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -280,6 +303,28 @@ export const deleteRepo = (repoId: string) =>
     `/repos/${encodeURIComponent(repoId)}`,
     { method: "DELETE" },
   );
+
+// ---------------------------------------------------------------------------
+// Analytics / Run groups
+// ---------------------------------------------------------------------------
+export interface QualityAnalyticsParams {
+  repo_id?: string;
+  limit?: number;
+}
+
+export const getQualityAnalytics = (params: QualityAnalyticsParams = {}) =>
+  request<QualityAnalytics>(`/analytics/quality${buildQuery({ ...params })}`);
+
+export const createRunGroup = (payload: RunGroupCreatePayload) =>
+  request<RunGroup>("/run-groups", jsonBody(payload));
+
+export const listRunGroups = (
+  params: { page?: number; page_size?: number } = {},
+) =>
+  request<Paginated<RunGroup>>(`/run-groups${buildQuery({ ...params })}`);
+
+export const getRunGroup = (groupId: string) =>
+  request<RunGroup>(`/run-groups/${encodeURIComponent(groupId)}`);
 
 export const getSettings = () => request<Settings>("/settings");
 

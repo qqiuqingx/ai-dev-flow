@@ -785,15 +785,25 @@ def test_orca_profiles_crud_validation_and_test_endpoint(client, tmp_path):
     # 默认种子：CLI 权限参数与 Orca 默认 Profile
     profiles = client.get("/api/v1/agent-profiles").json()["data"]["items"]
     by_id = {item["id"]: item for item in profiles}
-    assert by_id["codex-cli"]["config"]["command"] == ["codex", "exec", "--full-auto"]
+    assert by_id["codex-cli"]["config"]["command"] == [
+        "codex",
+        "exec",
+        "--full-auto",
+        "--json",
+    ]
     assert by_id["claude-cli"]["config"]["command"] == [
         "claude",
         "-p",
         "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
+        "--verbose",
     ]
     assert by_id["agy-cli"]["config"]["command"] == [
         "agy",
         "--dangerously-skip-permissions",
+        "--output-format",
+        "stream-json",
         "-p",
         "{prompt}",
     ]

@@ -19,5 +19,8 @@ async def submit_action(run_id: str, body: ActionRequest, request: Request):
         edited_decompose=body.edited_decompose,
         override_implement_agent=body.override_implement_agent,
         merge_strategy=body.merge_strategy,
+        override_agent=body.override_agent,
+        extra_instruction=body.extra_instruction,
+        run_remaining_auto=body.run_remaining_auto,
     )
     return ok(result, message="accepted")

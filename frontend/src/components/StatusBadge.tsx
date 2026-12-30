@@ -11,6 +11,7 @@ const TONE_MAP: Record<string, string> = {
   QUEUED: "tone-slate",
   RUNNING: "tone-blue",
   WAITING_DECOMPOSE_CONFIRM: "tone-amber",
+  WAITING_NEXT_STEP: "tone-amber",
   WAITING_HUMAN: "tone-amber",
   AUTO_PASSED: "tone-green",
   MERGED: "tone-violet",

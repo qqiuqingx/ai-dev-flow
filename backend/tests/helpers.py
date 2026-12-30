@@ -92,6 +92,7 @@ def create_run(
     pause_after_decompose=False,
     auto_merge=False,
     risk_threshold=None,
+    execution_mode="auto",
 ):
     payload = {
         "source_type": source_type,
@@ -100,6 +101,8 @@ def create_run(
         "pause_after_decompose": pause_after_decompose,
         "auto_merge": auto_merge,
     }
+    if execution_mode is not None:
+        payload["execution_mode"] = execution_mode
     if source_type == "jira":
         payload["source_key"] = source_key or "PROJ-1234"
         if title is not None:

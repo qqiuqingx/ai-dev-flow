@@ -21,6 +21,7 @@ from ..db.database import parse_profile_row, parse_repo_row
 from ..db.models import (
     ADAPTER_TYPES,
     AGENT_STAGES,
+    EXECUTION_MODES,
     PROFILE_ID_RE,
     SEVERITY_LEVELS,
     AgentProfilePayload,
@@ -405,6 +406,37 @@ def _validate_repo_data(data: Dict[str, Any]) -> Dict[str, Any]:
         timeout_sec = 600
     else:
         timeout_sec = _require_int_range(timeout_raw, "timeout_sec", 1, 86400)
+    repo_guidelines_raw = data.get("repo_guidelines")
+    if repo_guidelines_raw is None:
+        repo_guidelines = ""
+    elif not isinstance(repo_guidelines_raw, str):
+        raise validation_error(
+            "repo_guidelines 必须是字符串", field="repo_guidelines"
+        )
+    else:
+        repo_guidelines = repo_guidelines_raw
+        if len(repo_guidelines) > 20000:
+            raise validation_error(
+                "repo_guidelines 长度不能超过 20000", field="repo_guidelines"
+            )
+    checklist_raw = data.get("review_checklist")
+    if checklist_raw is None:
+        checklist_raw = []
+    if not isinstance(checklist_raw, list) or not all(
+        isinstance(item, str) for item in checklist_raw
+    ):
+        raise validation_error(
+            "review_checklist 必须是字符串数组", field="review_checklist"
+        )
+    review_checklist = [item.strip() for item in checklist_raw if item.strip()]
+    if len(review_checklist) > 50:
+        raise validation_error(
+            "review_checklist 最多允许 50 条", field="review_checklist"
+        )
+    if any(len(item) > 1000 for item in review_checklist):
+        raise validation_error(
+            "review_checklist 单条长度不能超过 1000", field="review_checklist"
+        )
     return {
         "id": repo_id,
         "name": name,
@@ -414,6 +446,8 @@ def _validate_repo_data(data: Dict[str, Any]) -> Dict[str, Any]:
         "sensitive_paths": [str(item) for item in sensitive_paths],
         "env": env,
         "timeout_sec": timeout_sec,
+        "repo_guidelines": repo_guidelines,
+        "review_checklist": review_checklist,
     }
 
 
@@ -430,6 +464,8 @@ def _build_repo_data(
         "sensitive_paths",
         "env",
         "timeout_sec",
+        "repo_guidelines",
+        "review_checklist",
     ):
         value = getattr(payload, field)
         merged[field] = value if value is not None else base.get(field)
@@ -503,6 +539,44 @@ def _require_int_range(value: Any, field: str, min_value: int, max_value: Option
 
 
 def _validate_settings(ctx: AppContext, settings: Dict[str, Any]) -> None:
+    workflow = settings.get("workflow")
+    if not isinstance(workflow, dict):
+        raise validation_error("workflow 必须是对象", field="workflow")
+    default_execution_mode = workflow.get("default_execution_mode")
+    if default_execution_mode not in EXECUTION_MODES:
+        raise validation_error(
+            f"workflow.default_execution_mode 只能是 {list(EXECUTION_MODES)}",
+            field="workflow.default_execution_mode",
+        )
+
+    prompt_templates = settings.get("prompt_templates")
+    if not isinstance(prompt_templates, dict):
+        raise validation_error("prompt_templates 必须是对象", field="prompt_templates")
+    global_guidelines = prompt_templates.get("global_guidelines", "")
+    if not isinstance(global_guidelines, str):
+        raise validation_error(
+            "prompt_templates.global_guidelines 必须是字符串",
+            field="prompt_templates.global_guidelines",
+        )
+    if len(global_guidelines) > 20000:
+        raise validation_error(
+            "prompt_templates.global_guidelines 长度不能超过 20000",
+            field="prompt_templates.global_guidelines",
+        )
+    global_checklist = prompt_templates.get("global_review_checklist", [])
+    if not isinstance(global_checklist, list) or not all(
+        isinstance(item, str) for item in global_checklist
+    ):
+        raise validation_error(
+            "prompt_templates.global_review_checklist 必须是字符串数组",
+            field="prompt_templates.global_review_checklist",
+        )
+    if len(global_checklist) > 50:
+        raise validation_error(
+            "prompt_templates.global_review_checklist 最多允许 50 条",
+            field="prompt_templates.global_review_checklist",
+        )
+
     agents = settings.get("default_stage_agents")
     if not isinstance(agents, dict):
         raise validation_error("default_stage_agents 必须是对象", field="default_stage_agents")

@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api import actions, config as config_api, inputs, runs, steps
+from .api import actions, analytics, config as config_api, groups, inputs, runs, steps
 from .config import AppConfig
 from .db.database import Database
 from .engine.log_store import LogStore
@@ -136,6 +136,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.include_router(steps.router)
     app.include_router(actions.router)
     app.include_router(config_api.router)
+    app.include_router(analytics.router)
+    app.include_router(groups.router)
 
     @app.get("/api/v1/health", include_in_schema=False)
     async def health():

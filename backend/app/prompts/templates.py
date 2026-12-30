@@ -36,16 +36,45 @@ REVIEW_SCHEMA_HINT = """{
     }
   ],
   "test_gaps": ["测试缺口"],
-  "recommendation": "approve_or_human | human_review | reject"
+  "recommendation": "approve_or_human | human_review | reject",
+  "checklist_results": [
+    {"item": "核对项原文", "status": "pass | warn | fail | na", "note": "核对说明"}
+  ]
 }"""
+
+
+def _guidelines_block(guidelines: Optional[str]) -> str:
+    text = (guidelines or "").strip()
+    if not text:
+        return ""
+    return f"\n仓库与团队规范（必须遵守）：\n{text}\n"
+
+
+def _review_checklist_block(review_checklist: Optional[List[str]]) -> str:
+    items: List[str] = []
+    for raw in review_checklist or []:
+        item = str(raw or "").strip()
+        if item and item not in items:
+            items.append(item)
+    if not items:
+        return ""
+    lines = "\n".join(f"- {item}" for item in items)
+    return (
+        "\n审查核对清单（必须逐项核对并给出结论）：\n"
+        f"{lines}\n"
+        "请在输出 JSON 中提供 checklist_results 数组，逐项对应以上核对项，每项格式："
+        '{"item": "核对项原文", "status": "pass|warn|fail|na", "note": "简要说明"}。\n'
+    )
 
 
 def build_decompose_prompt(
     requirement: Dict[str, Any],
     iteration: int = 1,
     extra_instruction: Optional[str] = None,
+    guidelines: Optional[str] = None,
 ) -> str:
     extra_block = f"\n附加指令：\n{extra_instruction}\n" if extra_instruction else ""
+    guidelines_block = _guidelines_block(guidelines)
     return f"""STAGE: decompose
 ITERATION: {iteration}
 SOURCE_KEY: {requirement.get('source_key') or ''}
@@ -63,7 +92,7 @@ SOURCE_KEY: {requirement.get('source_key') or ''}
 {json.dumps(requirement.get('comments') or [], ensure_ascii=False)}
 元信息：
 {json.dumps(requirement.get('metadata') or {}, ensure_ascii=False)}
-{extra_block}
+{guidelines_block}{extra_block}
 请输出如下结构的 JSON（严格遵守字段类型与枚举）：
 {DECOMPOSE_SCHEMA_HINT}
 
@@ -79,6 +108,7 @@ def build_implement_prompt(
     previous_review: Optional[Dict[str, Any]] = None,
     human_comments: Optional[List[str]] = None,
     extra_instruction: Optional[str] = None,
+    guidelines: Optional[str] = None,
 ) -> str:
     parts: List[str] = [
         "STAGE: implement",
@@ -95,6 +125,11 @@ def build_implement_prompt(
         json.dumps(decompose or {}, ensure_ascii=False, indent=2),
         "",
     ]
+    guideline_text = (guidelines or "").strip()
+    if guideline_text:
+        parts.append("仓库与团队规范（必须遵守）：")
+        parts.append(guideline_text)
+        parts.append("")
     if previous_review:
         parts.append("上一轮审查报告：")
         parts.append(json.dumps(previous_review, ensure_ascii=False, indent=2))
@@ -127,6 +162,8 @@ def build_review_prompt(
     diff_payload: Optional[Dict[str, Any]],
     iteration: int,
     extra_instruction: Optional[str] = None,
+    guidelines: Optional[str] = None,
+    review_checklist: Optional[List[str]] = None,
 ) -> str:
     diff = diff_payload or {}
     summary = diff.get("summary") or {}
@@ -136,6 +173,8 @@ def build_review_prompt(
         for item in files
     )
     extra_block = f"\n附加指令：\n{extra_instruction}\n" if extra_instruction else ""
+    guidelines_block = _guidelines_block(guidelines)
+    checklist_block = _review_checklist_block(review_checklist)
     return f"""STAGE: review
 ITERATION: {iteration}
 SOURCE_KEY: {run.get('source_key') or ''}
@@ -154,7 +193,7 @@ SOURCE_KEY: {run.get('source_key') or ''}
 {json.dumps(verify_result or {}, ensure_ascii=False)}
 变更统计：
 {json.dumps(summary, ensure_ascii=False)}
-{extra_block}
+{guidelines_block}{checklist_block}{extra_block}
 代码 Diff：
 {patch_text}
 

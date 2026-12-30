@@ -8,7 +8,7 @@ agent_profiles:
     adapter_type: cli
     supported_stages: [decompose, implement, review]
     config:
-      command: ["codex", "exec", "--full-auto"]
+      command: ["codex", "exec", "--full-auto", "--json"]
       stdin_mode: prompt
       timeout_sec: 900
       env: {}
@@ -19,7 +19,7 @@ agent_profiles:
     adapter_type: cli
     supported_stages: [decompose, implement, review]
     config:
-      command: ["claude", "-p", "--dangerously-skip-permissions"]
+      command: ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
       stdin_mode: prompt
       timeout_sec: 900
       env: {}
@@ -30,7 +30,7 @@ agent_profiles:
     adapter_type: cli
     supported_stages: [decompose, implement, review]
     config:
-      command: ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]
+      command: ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "-p", "{prompt}"]
       stdin_mode: none
       timeout_sec: 900
       env: {}
@@ -99,8 +99,19 @@ repos:
       - "pom\\.xml$"
     env:
       JAVA_HOME: "/Library/Java/JavaVirtualMachines/jdk1.8.0.jdk/Contents/Home"
+    repo_guidelines: |
+      遵循 AGENTS.md；多库查询必须显式路由数据源；异步任务需传递 MDC 日志上下文
+    review_checklist:
+      - 多库数据源路由核对
+      - DDL 变更核对
+      - 异步任务 ThreadLocal/MDC 日志上下文核对
 
 settings:
+  workflow:
+    default_execution_mode: step_by_step
+  prompt_templates:
+    global_guidelines: ""
+    global_review_checklist: []
   default_stage_agents:
     decompose: deepseek-api
     implement: codex-cli

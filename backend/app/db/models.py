@@ -22,6 +22,7 @@ RUN_STATUSES = [
     "QUEUED",
     "RUNNING",
     "WAITING_DECOMPOSE_CONFIRM",
+    "WAITING_NEXT_STEP",
     "WAITING_HUMAN",
     "AUTO_PASSED",
     "MERGED",
@@ -39,7 +40,14 @@ STEP_STATUSES = [
     "SKIPPED",
 ]
 TERMINAL_STEP_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED", "SKIPPED")
-ACTION_TYPES = ("approve_decompose", "approve_merge", "request_changes", "reject")
+ACTION_TYPES = (
+    "approve_decompose",
+    "approve_merge",
+    "request_changes",
+    "reject",
+    "proceed_next",
+)
+EXECUTION_MODES = ("step_by_step", "pause_after_decompose", "auto")
 ADAPTER_TYPES = ("cli", "openai_api", "orca")
 SEVERITY_LEVELS = ("blocker", "high", "medium", "low", "info")
 
@@ -101,6 +109,20 @@ class Question(BaseModel):
         return text if text in SEVERITY_LEVELS else "medium"
 
 
+class ChecklistItemResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    item: str = ""
+    status: str = "na"
+    note: str = ""
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalize_status(cls, value: Any) -> str:
+        text = str(value or "na").strip().lower()
+        return text if text in ("pass", "warn", "fail", "na") else "na"
+
+
 class ReviewReport(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -110,6 +132,7 @@ class ReviewReport(BaseModel):
     questions: List[Question] = Field(default_factory=list)
     test_gaps: List[str] = Field(default_factory=list)
     recommendation: str = "human_review"
+    checklist_results: List[ChecklistItemResult] = Field(default_factory=list)
 
 
 class ImplementSummary(BaseModel):
@@ -146,6 +169,7 @@ class CreateRunRequest(BaseModel):
     base_branch: Optional[str] = Field(default=None, max_length=120)
     stage_agents: Optional[Dict[str, str]] = None
     pause_after_decompose: bool = False
+    execution_mode: Optional[str] = None
     auto_merge: Optional[bool] = None
     risk_threshold: Optional[int] = Field(default=None, ge=0, le=100)
 
@@ -158,6 +182,9 @@ class ActionRequest(BaseModel):
     edited_decompose: Optional[Dict[str, Any]] = None
     override_implement_agent: Optional[str] = None
     merge_strategy: Optional[str] = None
+    override_agent: Optional[str] = None
+    extra_instruction: Optional[str] = Field(default=None, max_length=10000)
+    run_remaining_auto: bool = False
 
 
 class RetryStepRequest(BaseModel):
@@ -195,3 +222,27 @@ class RepoPayload(BaseModel):
     sensitive_paths: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
     timeout_sec: Optional[int] = None
+    repo_guidelines: Optional[str] = None
+    review_checklist: Optional[List[str]] = None
+
+
+class RunGroupRepoRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    repo_id: str = Field(min_length=1)
+    base_branch: Optional[str] = Field(default=None, max_length=120)
+    stage_agents: Optional[Dict[str, str]] = None
+
+
+class CreateRunGroupRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    source_type: str
+    source_key: Optional[str] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+    execution_mode: Optional[str] = None
+    pause_after_decompose: bool = False
+    auto_merge: Optional[bool] = None
+    risk_threshold: Optional[int] = Field(default=None, ge=0, le=100)
+    repos: List[RunGroupRepoRequest]

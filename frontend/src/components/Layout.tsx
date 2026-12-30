@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { NewRunDrawer } from "./NewRunDrawer";
-import { IconList, IconPlus, IconSettings, IconTerminal } from "./Icons";
+import { IconChart, IconList, IconPlus, IconSettings, IconTerminal } from "./Icons";
 
 export function Layout() {
   const location = useLocation();
@@ -10,6 +10,7 @@ export function Layout() {
 
   const path = location.pathname;
   const runsActive = path === "/" || path.startsWith("/runs");
+  const analyticsActive = path.startsWith("/analytics");
   const settingsActive = path.startsWith("/settings");
 
   return (
@@ -28,6 +29,12 @@ export function Layout() {
           <nav className="nav-links">
             <Link to="/" className={`nav-link ${runsActive ? "active" : ""}`}>
               <IconList size={15} /> 任务列表
+            </Link>
+            <Link
+              to="/analytics"
+              className={`nav-link ${analyticsActive ? "active" : ""}`}
+            >
+              <IconChart size={15} /> 质量统计
             </Link>
             <Link to="/settings" className={`nav-link ${settingsActive ? "active" : ""}`}>
               <IconSettings size={15} /> 系统配置

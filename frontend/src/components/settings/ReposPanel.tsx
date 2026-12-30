@@ -26,6 +26,60 @@ function splitLines(text: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+interface VerifyTemplate {
+  id: string;
+  label: string;
+  commands: string[];
+  env: Record<string, string>;
+  timeout_sec: number;
+}
+
+const VERIFY_COMMAND_TEMPLATES: VerifyTemplate[] = [
+  {
+    id: "jdk8-maven-test-compile",
+    label: "JDK8 + Maven 3.6 test-compile",
+    commands: ["mvn test-compile"],
+    env: {
+      JAVA_HOME: "/Library/Java/JavaVirtualMachines/jdk1.8.0.jdk/Contents/Home",
+    },
+    timeout_sec: 600,
+  },
+  {
+    id: "maven-test",
+    label: "Maven test",
+    commands: ["mvn test"],
+    env: {},
+    timeout_sec: 900,
+  },
+  {
+    id: "node-vite-build",
+    label: "Node / Vite build",
+    commands: ["npm run build"],
+    env: {},
+    timeout_sec: 600,
+  },
+  {
+    id: "python-pytest",
+    label: "Python pytest",
+    commands: [".venv/bin/pytest"],
+    env: {},
+    timeout_sec: 600,
+  },
+  {
+    id: "go-test",
+    label: "Go test",
+    commands: ["go test ./..."],
+    env: {},
+    timeout_sec: 900,
+  },
+];
+
+const COMMON_REVIEW_CHECKS = [
+  "多库数据源路由核对",
+  "DDL 变更核对",
+  "异步任务 ThreadLocal/MDC 日志上下文核对",
+];
+
 function RepoFormModal({
   repo,
   onClose,
@@ -48,8 +102,42 @@ function RepoFormModal({
   );
   const [env, setEnv] = useState<Record<string, string>>(repo?.env ?? {});
   const [timeoutSec, setTimeoutSec] = useState(String(repo?.timeout_sec ?? 600));
+  const [repoGuidelines, setRepoGuidelines] = useState(repo?.repo_guidelines ?? "");
+  const [reviewChecklistText, setReviewChecklistText] = useState(
+    (repo?.review_checklist ?? []).join("\n"),
+  );
+  const [selectedTemplate, setSelectedTemplate] = useState("");
+  const [envEditorKey, setEnvEditorKey] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const applyTemplate = (append: boolean) => {
+    const template = VERIFY_COMMAND_TEMPLATES.find(
+      (item) => item.id === selectedTemplate,
+    );
+    if (!template) return;
+    if (append) {
+      const current = splitLines(verifyCommandsText);
+      const merged = [...current];
+      for (const command of template.commands) {
+        if (!merged.includes(command)) merged.push(command);
+      }
+      setVerifyCommandsText(merged.join("\n"));
+    } else {
+      setVerifyCommandsText(template.commands.join("\n"));
+    }
+    if (Object.keys(template.env).length > 0) {
+      setEnv((prev) => ({ ...prev, ...template.env }));
+      setEnvEditorKey((value) => value + 1);
+    }
+    setTimeoutSec(String(template.timeout_sec));
+  };
+
+  const addChecklistItem = (item: string) => {
+    const current = splitLines(reviewChecklistText);
+    if (current.includes(item)) return;
+    setReviewChecklistText([...current, item].join("\n"));
+  };
 
   const handleSubmit = async () => {
     setError(null);
@@ -75,6 +163,15 @@ function RepoFormModal({
       setError("验证超时必须是 1~86400 的整数（秒）");
       return;
     }
+    if (repoGuidelines.length > 20000) {
+      setError("仓库规范长度不能超过 20000 字符");
+      return;
+    }
+    const reviewChecklist = splitLines(reviewChecklistText);
+    if (reviewChecklist.length > 50) {
+      setError("自定义审查 Checklist 最多允许 50 条");
+      return;
+    }
     const payload = {
       id: trimmedId,
       name: name.trim(),
@@ -84,6 +181,8 @@ function RepoFormModal({
       sensitive_paths: splitLines(sensitivePathsText),
       env,
       timeout_sec: timeout,
+      repo_guidelines: repoGuidelines,
+      review_checklist: reviewChecklist,
     };
     setSubmitting(true);
     try {
@@ -188,6 +287,42 @@ function RepoFormModal({
         </div>
       </div>
 
+      <div className="field">
+        <label>验证命令模板库</label>
+        <div className="template-picker-row">
+          <select
+            value={selectedTemplate}
+            onChange={(event) => setSelectedTemplate(event.target.value)}
+          >
+            <option value="">选择常用验证命令模板…</option>
+            {VERIFY_COMMAND_TEMPLATES.map((template) => (
+              <option key={template.id} value={template.id}>
+                {template.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => applyTemplate(false)}
+            disabled={!selectedTemplate}
+          >
+            覆盖填充
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => applyTemplate(true)}
+            disabled={!selectedTemplate}
+          >
+            追加填充
+          </button>
+        </div>
+        <p className="hint">
+          一键填充对应 verify_commands，并同步建议的环境变量（如 JAVA_HOME）与验证超时时间。
+        </p>
+      </div>
+
       <div className="field-row">
         <div className="field">
           <label>验证命令（每行一条，shell 执行）</label>
@@ -212,8 +347,43 @@ function RepoFormModal({
       </div>
 
       <div className="field">
+        <label>仓库规范（repo_guidelines）</label>
+        <textarea
+          rows={4}
+          value={repoGuidelines}
+          placeholder={"如：遵循 AGENTS.md；多库查询必须显式路由数据源；异步任务需传递 MDC 日志上下文"}
+          onChange={(event) => setRepoGuidelines(event.target.value)}
+        />
+        <p className="hint">将注入该仓库的拆解、实现与审查 Prompt，作为团队规范约束。</p>
+      </div>
+
+      <div className="field">
+        <label>自定义审查 Checklist（每行一条）</label>
+        <div className="checklist-quick-row">
+          {COMMON_REVIEW_CHECKS.map((item) => (
+            <button
+              key={item}
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => addChecklistItem(item)}
+            >
+              + {item}
+            </button>
+          ))}
+        </div>
+        <textarea
+          rows={4}
+          value={reviewChecklistText}
+          placeholder={"多库数据源路由核对\nDDL 变更核对\n异步任务 ThreadLocal/MDC 日志上下文核对"}
+          onChange={(event) => setReviewChecklistText(event.target.value)}
+        />
+        <p className="hint">审查阶段将逐项核对并在审查报告 checklist_results 中输出结论。</p>
+      </div>
+
+      <div className="field">
         <label>仓库级环境变量</label>
         <EnvEditor
+          key={`${isEdit ? repo?.id ?? "edit" : "new"}-${envEditorKey}`}
           initialValue={env}
           onChange={setEnv}
           keyPlaceholder="如 JAVA_HOME"
@@ -381,6 +551,26 @@ export function ReposPanel() {
                   {repo.sensitive_paths.map((pattern, index) => (
                     <code className="code-chip sensitive" key={index}>
                       {pattern}
+                    </code>
+                  ))}
+                </div>
+              )}
+              {repo.repo_guidelines && (
+                <div className="chip-row">
+                  <span className="muted small">仓库规范</span>
+                  <span className="small muted">
+                    {repo.repo_guidelines.length > 120
+                      ? `${repo.repo_guidelines.slice(0, 120)}…`
+                      : repo.repo_guidelines}
+                  </span>
+                </div>
+              )}
+              {(repo.review_checklist ?? []).length > 0 && (
+                <div className="chip-row">
+                  <span className="muted small">审查 Checklist</span>
+                  {(repo.review_checklist ?? []).map((item, index) => (
+                    <code className="code-chip" key={index}>
+                      {item}
                     </code>
                   ))}
                 </div>
