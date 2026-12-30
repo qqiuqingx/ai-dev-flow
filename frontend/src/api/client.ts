@@ -3,6 +3,7 @@ import type {
   AgentProfile,
   ArtifactResponse,
   CreateRunPayload,
+  DecomposeQAView,
   DecomposeResult,
   DiffResponse,
   GateDecision,
@@ -10,6 +11,7 @@ import type {
   MyJiraIssuesResponse,
   Paginated,
   QualityAnalytics,
+  QuestionAnswerInput,
   RepoConfig,
   RequirementSpec,
   RunGroup,
@@ -199,6 +201,41 @@ export const submitAction = (runId: string, payload: ActionPayload) =>
   request<Record<string, unknown>>(
     `/runs/${encodeURIComponent(runId)}/actions`,
     jsonBody(payload),
+  );
+
+export interface SaveDecomposeQAPayload {
+  step_id?: string | null;
+  answers: QuestionAnswerInput[];
+}
+
+export const saveDecomposeQA = (
+  runId: string,
+  payload: SaveDecomposeQAPayload,
+) =>
+  request<DecomposeQAView>(
+    `/runs/${encodeURIComponent(runId)}/decompose-qa`,
+    { method: "PUT", body: JSON.stringify(payload) },
+  );
+
+export interface ExportDecomposeQAParams {
+  only_pending?: boolean;
+  category?: string;
+}
+
+export interface DecomposeQAExportResponse {
+  markdown: string;
+  count: number;
+  step_id: string;
+}
+
+export const exportDecomposeQA = (
+  runId: string,
+  params: ExportDecomposeQAParams = {},
+) =>
+  request<DecomposeQAExportResponse>(
+    `/runs/${encodeURIComponent(runId)}/decompose-qa/export${buildQuery({
+      ...params,
+    })}`,
   );
 
 export interface ProceedNextPayload {

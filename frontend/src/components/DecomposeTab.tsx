@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ApiError,
   describeError,
@@ -8,6 +8,7 @@ import {
 import type { DecomposeResult, RunDetail } from "../api/types";
 import { formatJsonShort, formatTime } from "../utils/format";
 import { IconAlert, IconCheck, IconEdit, IconSpinner, IconX } from "./Icons";
+import { DecomposeQAPanel, draftsFromQaView } from "./DecomposeQAPanel";
 
 interface DecomposeTabProps {
   run: RunDetail;
@@ -142,6 +143,10 @@ export function DecomposeTab({ run, iteration, onUpdated }: DecomposeTabProps) {
   const spec = run.input_spec;
   const openQuestions = decompose?.open_questions ?? [];
   const risks = decompose?.risks ?? [];
+  const qaView = run.decompose_qa ?? null;
+  const qaItems = qaView?.items ?? [];
+  const showReadonlyQa = !waiting && qaItems.length > 0;
+  const readonlyDrafts = useMemo(() => draftsFromQaView(qaView), [qaView]);
 
   return (
     <div className="tab-content decompose-tab">
@@ -151,7 +156,10 @@ export function DecomposeTab({ run, iteration, onUpdated }: DecomposeTabProps) {
         </div>
       )}
 
-      {!loading && decompose && (openQuestions.length > 0 || risks.length > 0) && (
+      {!loading &&
+        decompose &&
+        !showReadonlyQa &&
+        (openQuestions.length > 0 || risks.length > 0) && (
         <div className="decompose-callout-grid decompose-tab-callout">
           <div className="decompose-callout-card questions">
             <div className="decompose-callout-head">
@@ -191,6 +199,46 @@ export function DecomposeTab({ run, iteration, onUpdated }: DecomposeTabProps) {
               <p className="callout-empty">本次拆解未标记显式风险点。</p>
             )}
           </div>
+        </div>
+      )}
+
+      {!loading && showReadonlyQa && qaView && (
+        <div className="card decompose-qa-readonly-card">
+          <div className="card-header">
+            <h3>
+              <IconAlert size={16} /> 待确认点与确认结论
+            </h3>
+            <span className="badge tone-slate badge-compact">
+              共 {qaView.stats.total} 条 · 已处理{" "}
+              {qaView.stats.total - qaView.stats.pending}
+            </span>
+          </div>
+          <div className="card-body">
+            <DecomposeQAPanel
+              runId={run.id}
+              qaView={qaView}
+              readonly
+              value={readonlyDrafts}
+            />
+          </div>
+        </div>
+      )}
+
+      {!loading && showReadonlyQa && risks.length > 0 && (
+        <div className="decompose-callout-card risks decompose-readonly-risks">
+          <div className="decompose-callout-head">
+            <IconAlert size={15} />
+            <strong>风险点提示</strong>
+            <span className="callout-count">{risks.length}</span>
+          </div>
+          <ul className="callout-list">
+            {risks.map((item, index) => (
+              <li key={index}>
+                <span className="callout-index">R{index + 1}</span>
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 

@@ -22,5 +22,6 @@ async def submit_action(run_id: str, body: ActionRequest, request: Request):
         override_agent=body.override_agent,
         extra_instruction=body.extra_instruction,
         run_remaining_auto=body.run_remaining_auto,
+        qa_answers=body.qa_answers,
     )
     return ok(result, message="accepted")

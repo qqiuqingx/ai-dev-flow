@@ -80,6 +80,70 @@ def main():
             "acceptance_criteria": ["feature file updated"],
             "risks": [],
         }
+        if os.environ.get("MOCK_DECOMPOSE_QUESTIONS") == "1":
+            if (
+                "上一轮拆解结果" in prompt
+                and os.environ.get("MOCK_REFINE_CLEAR_QUESTIONS") == "1"
+            ):
+                result["open_questions"] = []
+                result["question_items"] = []
+            else:
+                result["open_questions"] = [
+                    "是否透传 operateType？",
+                    "是否允许 operateType 为 null？",
+                    "是否需要新增枚举校验？",
+                ]
+                result["question_items"] = [
+                    {
+                        "id": "Q1",
+                        "question": "是否透传 operateType？",
+                        "category": "business_rule",
+                        "blocking": True,
+                        "recommended_answer": "缺省时透传整型",
+                        "owner": "产品经理",
+                    },
+                    {
+                        "id": "Q2",
+                        "question": "是否允许 operateType 为 null？",
+                        "category": "external_contract",
+                        "blocking": True,
+                        "recommended_answer": "允许为 null，null 时不输出该字段",
+                        "owner": "音乐总线",
+                    },
+                    {
+                        "id": "Q3",
+                        "question": "是否需要新增枚举校验？",
+                        "category": "internal_tech",
+                        "blocking": False,
+                        "recommended_answer": "",
+                        "owner": "研发自查",
+                    },
+                ]
+        if os.environ.get("MOCK_ROUND_RENUMBER_QUESTIONS") == "1":
+            if "上一轮拆解结果" in prompt:
+                result["open_questions"] = ["问题 B：是否需要新增幂等校验？"]
+                result["question_items"] = [
+                    {
+                        "id": "Q1",
+                        "question": "问题 B：是否需要新增幂等校验？",
+                        "category": "internal_tech",
+                        "blocking": True,
+                        "recommended_answer": "",
+                        "owner": "研发自查",
+                    }
+                ]
+            else:
+                result["open_questions"] = ["问题 A：operateType 缺省时是否透传？"]
+                result["question_items"] = [
+                    {
+                        "id": "Q1",
+                        "question": "问题 A：operateType 缺省时是否透传？",
+                        "category": "business_rule",
+                        "blocking": True,
+                        "recommended_answer": "缺省透传整型",
+                        "owner": "产品经理",
+                    }
+                ]
         write_step_output(workspace, result)
         print("```json", flush=True)
         print(json.dumps(result, ensure_ascii=False), flush=True)

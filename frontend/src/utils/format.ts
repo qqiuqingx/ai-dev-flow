@@ -1,6 +1,8 @@
 import type {
   AgentStage,
   ExecutionMode,
+  QuestionAnswerStatus,
+  QuestionCategory,
   RunStage,
   RunStatus,
   StepStatus,
@@ -72,11 +74,76 @@ export const STEP_STATUS_LABELS: Record<StepStatus, string> = {
 
 export const ACTION_LABELS: Record<string, string> = {
   approve_decompose: "确认拆解",
+  refine_decompose: "补充答复并重新拆解",
   approve_merge: "批准合并",
   request_changes: "打回重做",
   reject: "拒绝关闭",
   proceed_next: "开始下一步",
 };
+
+export const QUESTION_CATEGORY_LABELS: Record<QuestionCategory, string> = {
+  internal_tech: "内部技术",
+  external_contract: "外部契约",
+  business_rule: "业务拍板",
+  general: "一般",
+};
+
+export const QUESTION_ANSWER_STATUS_LABELS: Record<
+  QuestionAnswerStatus,
+  string
+> = {
+  pending: "待确认",
+  confirmed: "已拍板",
+  adopt_recommended: "采纳推荐",
+  deferred: "暂缓/Mock",
+};
+
+export const QUESTION_CATEGORY_TONES: Record<QuestionCategory, string> = {
+  internal_tech: "tone-blue",
+  external_contract: "tone-violet",
+  business_rule: "tone-amber",
+  general: "tone-slate",
+};
+
+export const QUESTION_STATUS_TONES: Record<QuestionAnswerStatus, string> = {
+  pending: "tone-amber",
+  confirmed: "tone-green",
+  adopt_recommended: "tone-blue",
+  deferred: "tone-slate",
+};
+
+export const QUESTION_ANSWER_STATUSES: QuestionAnswerStatus[] = [
+  "pending",
+  "confirmed",
+  "adopt_recommended",
+  "deferred",
+];
+
+export function questionCategoryLabel(category: string): string {
+  return (
+    QUESTION_CATEGORY_LABELS[category as QuestionCategory] ?? category ?? "一般"
+  );
+}
+
+export function questionStatusLabel(status: string): string {
+  return (
+    QUESTION_ANSWER_STATUS_LABELS[status as QuestionAnswerStatus] ??
+    status ??
+    "待确认"
+  );
+}
+
+export function questionCategoryTone(category: string): string {
+  return (
+    QUESTION_CATEGORY_TONES[category as QuestionCategory] ?? "tone-slate"
+  );
+}
+
+export function questionStatusTone(status: string): string {
+  return (
+    QUESTION_STATUS_TONES[status as QuestionAnswerStatus] ?? "tone-amber"
+  );
+}
 
 export const EXECUTION_MODE_LABELS: Record<ExecutionMode, string> = {
   step_by_step: "逐步手动推进",

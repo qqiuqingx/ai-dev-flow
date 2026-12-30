@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # 状态与枚举常量
@@ -42,6 +42,7 @@ STEP_STATUSES = [
 TERMINAL_STEP_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED", "SKIPPED")
 ACTION_TYPES = (
     "approve_decompose",
+    "refine_decompose",
     "approve_merge",
     "request_changes",
     "reject",
@@ -50,6 +51,21 @@ ACTION_TYPES = (
 EXECUTION_MODES = ("step_by_step", "pause_after_decompose", "auto")
 ADAPTER_TYPES = ("cli", "openai_api", "orca")
 SEVERITY_LEVELS = ("blocker", "high", "medium", "low", "info")
+
+QUESTION_CATEGORIES = ("internal_tech", "external_contract", "business_rule", "general")
+QUESTION_ANSWER_STATUSES = ("pending", "confirmed", "adopt_recommended", "deferred")
+QUESTION_CATEGORY_LABELS = {
+    "internal_tech": "内部技术",
+    "external_contract": "外部契约",
+    "business_rule": "业务拍板",
+    "general": "一般",
+}
+QUESTION_STATUS_LABELS = {
+    "pending": "待确认",
+    "confirmed": "已拍板",
+    "adopt_recommended": "采纳推荐",
+    "deferred": "暂缓/Mock",
+}
 
 JIRA_KEY_RE = r"^[A-Z][A-Z0-9_]+-\d+$"
 PROFILE_ID_RE = r"^[a-z0-9][a-z0-9_-]{1,63}$"
@@ -67,6 +83,32 @@ class Subtask(BaseModel):
     files: List[str] = Field(default_factory=list)
 
 
+class DecomposeQuestionItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = "Q1"
+    question: str
+    category: str = "general"
+    blocking: bool = True
+    recommended_answer: str = ""
+    owner: str = ""
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, value: Any) -> str:
+        text = str(value or "general").strip().lower()
+        return text if text in QUESTION_CATEGORIES else "general"
+
+    @field_validator("blocking", mode="before")
+    @classmethod
+    def _normalize_blocking(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("false", "0", "no")
+        return True if value is None else bool(value)
+
+
 class DecomposeResult(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -75,6 +117,7 @@ class DecomposeResult(BaseModel):
     affected_files: List[str] = Field(default_factory=list)
     acceptance_criteria: List[str] = Field(default_factory=list)
     open_questions: List[str] = Field(default_factory=list)
+    question_items: List[DecomposeQuestionItem] = Field(default_factory=list)
     risks: List[str] = Field(default_factory=list)
 
     @field_validator("subtasks", mode="before")
@@ -120,6 +163,90 @@ class DecomposeResult(BaseModel):
                 elif extra_text:
                     coerced.append(extra_text)
         return coerced
+
+    @field_validator("question_items", mode="before")
+    @classmethod
+    def _coerce_question_items(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return []
+        coerced: List[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    coerced.append({"question": text})
+            elif isinstance(item, dict):
+                coerced.append(item)
+        return coerced
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_question_items(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        raw_questions = data.get("open_questions")
+        raw_items = data.get("question_items")
+        if not raw_items and isinstance(raw_questions, list) and raw_questions:
+            generated: List[Dict[str, Any]] = []
+            for item in raw_questions:
+                if isinstance(item, str):
+                    text = item.strip()
+                    if not text:
+                        continue
+                    generated.append(
+                        {"id": f"Q{len(generated) + 1}", "question": text}
+                    )
+                elif isinstance(item, dict):
+                    primary = (
+                        item.get("question")
+                        or item.get("title")
+                        or item.get("item")
+                        or item.get("risk")
+                        or item.get("detail")
+                        or ""
+                    )
+                    text = str(primary).strip()
+                    if not text:
+                        continue
+                    recommended = (
+                        item.get("recommended_answer")
+                        or item.get("suggestion")
+                        or ""
+                    )
+                    generated.append(
+                        {
+                            "id": str(item.get("id") or f"Q{len(generated) + 1}"),
+                            "question": text,
+                            "category": item.get("category", "general"),
+                            "blocking": item.get("blocking", True),
+                            "recommended_answer": str(recommended or ""),
+                            "owner": str(item.get("owner") or ""),
+                        }
+                    )
+            data["question_items"] = generated
+        elif not raw_questions and isinstance(raw_items, list) and raw_items:
+            derived: List[str] = []
+            for item in raw_items:
+                if isinstance(item, str):
+                    text = item.strip()
+                    if text:
+                        derived.append(text)
+                elif isinstance(item, dict):
+                    question = str(item.get("question") or "").strip()
+                    recommended = str(
+                        item.get("recommended_answer")
+                        or item.get("suggestion")
+                        or ""
+                    ).strip()
+                    if question and recommended:
+                        derived.append(f"{question}（建议：{recommended}）")
+                    elif question:
+                        derived.append(question)
+                    elif recommended:
+                        derived.append(recommended)
+            data["open_questions"] = derived
+        return data
 
 
 class Question(BaseModel):
@@ -206,6 +333,21 @@ class CreateRunRequest(BaseModel):
     risk_threshold: Optional[int] = Field(default=None, ge=0, le=100)
 
 
+class QuestionAnswerInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    question_id: str = Field(min_length=1, max_length=64)
+    status: str = "pending"
+    answer: str = Field(default="", max_length=4000)
+
+
+class SaveDecomposeQARequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    step_id: Optional[str] = None
+    answers: List[QuestionAnswerInput] = Field(default_factory=list)
+
+
 class ActionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -217,6 +359,7 @@ class ActionRequest(BaseModel):
     override_agent: Optional[str] = None
     extra_instruction: Optional[str] = Field(default=None, max_length=10000)
     run_remaining_auto: bool = False
+    qa_answers: Optional[List[QuestionAnswerInput]] = None
 
 
 class RetryStepRequest(BaseModel):

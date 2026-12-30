@@ -26,13 +26,17 @@ from ..db.database import Database, parse_profile_row, parse_repo_row
 from ..db.models import (
     ACTION_TYPES,
     AGENT_STAGES,
+    QUESTION_ANSWER_STATUSES,
+    QUESTION_CATEGORY_LABELS,
+    QUESTION_STATUS_LABELS,
     STAGES,
     TERMINAL_RUN_STATUSES,
     DecomposeResult,
     ImplementSummary,
     ReviewReport,
 )
-from ..errors import conflict, not_found, validation_error
+from ..db.serializers import build_decompose_qa_view
+from ..errors import ApiError, conflict, not_found, validation_error
 from ..prompts.templates import (
     DECOMPOSE_SCHEMA_HINT,
     REVIEW_SCHEMA_HINT,
@@ -300,6 +304,7 @@ class Orchestrator:
                 should_pause_decompose = (
                     execution_mode in ("step_by_step", "pause_after_decompose")
                     or pause_after_decompose
+                    or self._has_refine_action(run_id, current_iteration)
                 )
                 if should_pause_decompose and not self._decompose_confirmed(
                     run_id, current_iteration
@@ -332,6 +337,15 @@ class Orchestrator:
     def _decompose_confirmed(self, run_id: str, iteration: int) -> bool:
         for action in self.db.list_human_actions(run_id):
             if action["action"] == "approve_decompose" and action["iteration"] == iteration:
+                return True
+        return False
+
+    def _has_refine_action(self, run_id: str, iteration: int) -> bool:
+        for action in self.db.list_human_actions(run_id):
+            if (
+                action["action"] == "refine_decompose"
+                and int(action["iteration"]) == iteration
+            ):
                 return True
         return False
 
@@ -810,8 +824,40 @@ class Orchestrator:
         except ValueError as exc:
             raise StepFailed(str(exc))
         requirement = json_loads(run.get("input_spec_json"), {}) or {}
+        previous_decompose: Optional[Dict[str, Any]] = None
+        qa_resolutions: List[str] = []
+        refine_actions = [
+            action
+            for action in self.db.list_human_actions(run_id)
+            if action["action"] == "refine_decompose"
+            and int(action["iteration"]) == iteration
+        ]
+        if refine_actions:
+            previous_step = self._find_previous_succeeded_decompose(run_id)
+            if previous_step is not None:
+                parsed = json_loads(previous_step.get("output_json"), None)
+                if isinstance(parsed, dict):
+                    previous_decompose = parsed
+            qa_resolutions = self._format_qa_resolutions(run_id, iteration=iteration)
+            for action in refine_actions:
+                comment_text = str(action.get("comment") or "").strip()
+                if comment_text:
+                    line = f"人工补充说明：{comment_text}"
+                    if line not in qa_resolutions:
+                        qa_resolutions.append(line)
+                payload = json_loads(action.get("payload_json"), {}) or {}
+                extra_text = str(payload.get("extra_instruction") or "").strip()
+                if extra_text:
+                    line = f"人工补充指令：{extra_text}"
+                    if line not in qa_resolutions:
+                        qa_resolutions.append(line)
         prompt = build_decompose_prompt(
-            requirement, iteration, extra_instruction, guidelines=guidelines
+            requirement,
+            iteration,
+            extra_instruction,
+            guidelines=guidelines,
+            previous_decompose=previous_decompose,
+            qa_resolutions=qa_resolutions or None,
         )
         timeout_sec = self._profile_timeout(profile, 900)
         writer.write("system", f"使用 Agent Profile: {profile_id} (adapter={profile['adapter_type']})", "info")
@@ -871,8 +917,11 @@ class Orchestrator:
                 human_comments.append(str(action["comment"]))
             elif action["action"] == "approve_decompose" and action.get("comment"):
                 text = str(action["comment"]).strip()
-                if text:
+                if text and text not in decompose_comments:
                     decompose_comments.append(text)
+        for resolution in self._format_qa_resolutions(run_id, iteration=iteration):
+            if resolution not in decompose_comments:
+                decompose_comments.append(resolution)
         prompt = build_implement_prompt(
             run,
             requirement,
@@ -1148,6 +1197,7 @@ class Orchestrator:
         override_agent: Optional[str] = None,
         extra_instruction: Optional[str] = None,
         run_remaining_auto: bool = False,
+        qa_answers: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         run = self.db.get_run(run_id)
         if run is None:
@@ -1174,6 +1224,7 @@ class Orchestrator:
 
         allowed_statuses = {
             "approve_decompose": ["WAITING_DECOMPOSE_CONFIRM"],
+            "refine_decompose": ["WAITING_DECOMPOSE_CONFIRM"],
             "approve_merge": ["WAITING_HUMAN", "AUTO_PASSED"],
             "request_changes": ["WAITING_HUMAN", "AUTO_PASSED"],
             "reject": [
@@ -1200,6 +1251,15 @@ class Orchestrator:
                 run_remaining_auto,
                 override_agent=override_agent or override_implement_agent,
                 extra_instruction=extra_instruction,
+                qa_answers=qa_answers,
+            )
+        if action == "refine_decompose":
+            return await self._action_refine_decompose(
+                run,
+                comment,
+                qa_answers=qa_answers,
+                override_agent=override_agent,
+                extra_instruction=extra_instruction,
             )
         if action == "approve_merge":
             return await self._action_approve_merge(run, comment, strategy)
@@ -1215,6 +1275,222 @@ class Orchestrator:
             )
         return await self._action_reject(run, comment)
 
+    def _find_previous_succeeded_decompose(self, run_id: str) -> Optional[Dict[str, Any]]:
+        for step in reversed(self.db.list_steps(run_id)):
+            if (
+                step["stage"] == "decompose"
+                and step["status"] == "SUCCEEDED"
+                and step.get("output_json")
+            ):
+                return step
+        return None
+
+    @staticmethod
+    def _qa_input_to_dict(raw: Any) -> Dict[str, Any]:
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump()
+        if not isinstance(raw, dict):
+            raise ApiError(
+                422,
+                "VALIDATION_ERROR",
+                "qa_answers 条目格式不合法",
+                {"field": "qa_answers"},
+            )
+        return raw
+
+    def _save_qa_answers(
+        self, run_id: str, step_id: str, qa_answers: Optional[List[Any]]
+    ) -> List[Dict[str, Any]]:
+        if not qa_answers:
+            return []
+        step = self.db.get_step(step_id)
+        if (
+            step is None
+            or step["run_id"] != run_id
+            or step["stage"] != "decompose"
+        ):
+            raise not_found(f"拆解 Step 不存在: {step_id}")
+        view = build_decompose_qa_view(self.db, run_id, step)
+        question_map = {item["id"]: item["question"] for item in view["items"]}
+        existing_map = {
+            str(row.get("question_id")): row
+            for row in self.db.list_decompose_qa(run_id, step_id)
+        }
+        records: List[Dict[str, Any]] = []
+        for raw in qa_answers:
+            item = self._qa_input_to_dict(raw)
+            question_id = str(item.get("question_id") or "").strip()
+            if not question_id:
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "question_id 不能为空",
+                    {"field": "question_id"},
+                )
+            status = str(item.get("status") or "pending").strip().lower()
+            if status not in QUESTION_ANSWER_STATUSES:
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"非法 status: {status}，只能是 {list(QUESTION_ANSWER_STATUSES)}",
+                    {"field": "status", "question_id": question_id},
+                )
+            answer = str(item.get("answer") or "")
+            if len(answer) > 4000:
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "answer 长度不能超过 4000",
+                    {"field": "answer", "question_id": question_id},
+                )
+            if question_id not in question_map and question_id not in existing_map:
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"question_id 不存在于当前拆解结果: {question_id}",
+                    {"field": "question_id", "question_id": question_id},
+                )
+            question_text = question_map.get(question_id)
+            if question_text is None:
+                question_text = str(
+                    (existing_map.get(question_id) or {}).get("question_text") or ""
+                )
+            records.append(
+                {
+                    "question_id": question_id,
+                    "question_text": question_text,
+                    "status": status,
+                    "answer": answer,
+                }
+            )
+        if records:
+            self.db.upsert_decompose_qa(run_id, step_id, records)
+        return records
+
+    def _qa_snapshot(self, run_id: str, step_id: Optional[str]) -> List[Dict[str, Any]]:
+        if not step_id:
+            return []
+        step = self.db.get_step(step_id)
+        if step is None:
+            return []
+        view = build_decompose_qa_view(self.db, run_id, step)
+        snapshot: List[Dict[str, Any]] = []
+        for item in view["items"]:
+            status = item.get("status") or "pending"
+            answer = str(item.get("answer") or "").strip()
+            if status == "pending" and not answer:
+                continue
+            snapshot.append(
+                {
+                    "question_id": item["id"],
+                    "id": item["id"],
+                    "question": item["question"],
+                    "category": item.get("category") or "general",
+                    "blocking": bool(item.get("blocking", True)),
+                    "recommended_answer": item.get("recommended_answer") or "",
+                    "owner": item.get("owner") or "",
+                    "status": status,
+                    "answer": answer,
+                }
+            )
+        return snapshot
+
+    def _format_qa_resolutions(
+        self, run_id: str, iteration: Optional[int] = None
+    ) -> List[str]:
+        entries: Dict[str, Dict[str, Any]] = {}
+        for action in self.db.list_human_actions(run_id):
+            if action["action"] not in ("refine_decompose", "approve_decompose"):
+                continue
+            if iteration is not None and int(action["iteration"]) > iteration:
+                continue
+            payload = json_loads(action.get("payload_json"), {}) or {}
+            for raw in payload.get("qa_resolutions") or []:
+                if not isinstance(raw, dict):
+                    continue
+                qid = str(raw.get("question_id") or raw.get("id") or "").strip()
+                if not qid:
+                    continue
+                status = str(raw.get("status") or "pending").strip().lower()
+                answer = str(raw.get("answer") or "").strip()
+                if status == "pending" and not answer:
+                    continue
+                question = str(raw.get("question") or "").strip()
+                key = question.lower() if question else f"__id__:{qid}"
+                entries[key] = {
+                    "question_id": qid,
+                    "question": question,
+                    "category": str(raw.get("category") or "general"),
+                    "blocking": bool(raw.get("blocking", True)),
+                    "recommended_answer": str(raw.get("recommended_answer") or ""),
+                    "owner": str(raw.get("owner") or ""),
+                    "status": status,
+                    "answer": answer,
+                }
+        step = None
+        if iteration is not None:
+            step = self.db.find_latest_step(run_id, "decompose", iteration)
+        if step is None:
+            step = self.db.find_latest_step(run_id, "decompose")
+        if step is not None:
+            view = build_decompose_qa_view(self.db, run_id, step)
+            for item in view["items"]:
+                status = item.get("status") or "pending"
+                answer = str(item.get("answer") or "").strip()
+                if status == "pending" and not answer:
+                    continue
+                qid = str(item["id"])
+                question = str(item.get("question") or "").strip()
+                key = question.lower() if question else f"__id__:{qid}"
+                entries[key] = {
+                    "question_id": qid,
+                    "question": question,
+                    "category": item.get("category") or "general",
+                    "blocking": bool(item.get("blocking", True)),
+                    "recommended_answer": item.get("recommended_answer") or "",
+                    "owner": item.get("owner") or "",
+                    "status": status,
+                    "answer": answer,
+                }
+        lines: List[str] = []
+        for item in entries.values():
+            qid = item.get("question_id") or ""
+            status = item["status"]
+            status_label = QUESTION_STATUS_LABELS.get(status, status)
+            category_label = QUESTION_CATEGORY_LABELS.get(
+                item.get("category") or "general", item.get("category") or "general"
+            )
+            blocking_label = "阻塞" if item.get("blocking") else "非阻塞"
+            answer = item.get("answer") or ""
+            if not answer:
+                if status == "adopt_recommended":
+                    answer = item.get("recommended_answer") or "采纳 AI 推荐方案"
+                elif status == "deferred":
+                    answer = "暂缓处理（可先用 Mock 或占位实现）"
+                elif status == "confirmed":
+                    answer = "已确认（未填写文字结论）"
+            question = item.get("question") or ""
+            lines.append(
+                f"{qid}（{category_label}·{blocking_label}）"
+                f"[{status_label}·{status}] {question}：{answer}"
+            )
+        return lines
+
+    def _validate_decompose_override(self, profile_id: str) -> None:
+        row = self.db.get_profile(profile_id)
+        if row is None:
+            raise not_found(f"Agent Profile 不存在: {profile_id}")
+        profile = parse_profile_row(row)
+        if not profile["enabled"]:
+            raise validation_error(
+                f"Agent Profile 已禁用: {profile_id}", field="override_agent"
+            )
+        if "decompose" not in profile["supported_stages"]:
+            raise validation_error(
+                f"Agent Profile {profile_id} 不支持阶段 decompose",
+                field="override_agent",
+            )
+
     async def _action_approve_decompose(
         self,
         run: Dict[str, Any],
@@ -1224,6 +1500,7 @@ class Orchestrator:
         *,
         override_agent: Optional[str] = None,
         extra_instruction: Optional[str] = None,
+        qa_answers: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         run_id = run["id"]
         iteration = int(run["iteration"])
@@ -1239,6 +1516,7 @@ class Orchestrator:
             payload["override_agent"] = override_agent
         if extra_instruction:
             payload["extra_instruction"] = extra_instruction
+        decompose_step_id: Optional[str] = None
         if edited_decompose is not None:
             from pydantic import ValidationError
 
@@ -1253,7 +1531,20 @@ class Orchestrator:
             step = self.db.find_latest_step(run_id, "decompose", iteration)
             if step is not None:
                 self.db.update_step(step["id"], output=edited)
+                decompose_step_id = step["id"]
             payload["edited_decompose"] = edited
+        if qa_answers:
+            if decompose_step_id is None:
+                step = self.db.find_latest_step(run_id, "decompose", iteration)
+                decompose_step_id = step["id"] if step is not None else None
+            if decompose_step_id is not None:
+                self._save_qa_answers(run_id, decompose_step_id, qa_answers)
+        if decompose_step_id is None:
+            step = self.db.find_latest_step(run_id, "decompose", iteration)
+            decompose_step_id = step["id"] if step is not None else None
+        snapshot = self._qa_snapshot(run_id, decompose_step_id)
+        if snapshot:
+            payload["qa_resolutions"] = snapshot
         self.db.add_human_action(
             run_id, iteration, "approve_decompose", comment, payload or None
         )
@@ -1284,6 +1575,104 @@ class Orchestrator:
             "current_stage": "implement",
             "override_agent": resolved_override,
             "run_remaining_auto": bool(run_remaining_auto),
+        }
+
+    async def _action_refine_decompose(
+        self,
+        run: Dict[str, Any],
+        comment: Optional[str],
+        *,
+        qa_answers: Optional[List[Any]] = None,
+        override_agent: Optional[str] = None,
+        extra_instruction: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from ..utils import json_dumps
+
+        run_id = run["id"]
+        iteration = int(run["iteration"])
+        latest_step = self.db.find_latest_step(run_id, "decompose", iteration)
+        if latest_step is None:
+            latest_step = self.db.find_latest_step(run_id, "decompose")
+        if latest_step is None:
+            raise conflict("尚未生成拆解结果，无法重新拆解")
+        step_id = latest_step["id"]
+        if qa_answers:
+            self._save_qa_answers(run_id, step_id, qa_answers)
+        view = build_decompose_qa_view(self.db, run_id, latest_step)
+        answered_items = [
+            item
+            for item in view["items"]
+            if item.get("status") != "pending"
+            or str(item.get("answer") or "").strip()
+        ]
+        comment_text = (comment or "").strip()
+        extra_text = (extra_instruction or "").strip()
+        if not answered_items and not comment_text and not extra_text:
+            raise ApiError(
+                422,
+                "VALIDATION_ERROR",
+                "请至少答复一个待确认点，或填写补充说明 / 附加指令后再重新拆解",
+                {"field": "qa_answers"},
+            )
+
+        stage_agents = json_loads(run.get("stage_agents_json"), {}) or {}
+        resolved_override: Optional[str] = None
+        if override_agent:
+            self._validate_decompose_override(override_agent)
+            stage_agents["decompose"] = override_agent
+            resolved_override = override_agent
+
+        snapshot = self._qa_snapshot(run_id, step_id)
+        payload: Dict[str, Any] = {
+            "from_step_id": step_id,
+            "qa_resolutions": snapshot,
+            "override_agent": resolved_override,
+            "extra_instruction": extra_text or None,
+        }
+        self.db.add_human_action(
+            run_id, iteration, "refine_decompose", comment, payload
+        )
+
+        attempt = self.db.next_attempt(run_id, "decompose", iteration)
+        new_step_id = self.db.next_step_id()
+        log_rel = self.log_store.relative_log_path(run_id, new_step_id)
+        agent_profile_id = resolved_override or stage_agents.get("decompose")
+        self.db.create_step(
+            {
+                "id": new_step_id,
+                "run_id": run_id,
+                "stage": "decompose",
+                "iteration": iteration,
+                "attempt": attempt,
+                "agent_profile_id": agent_profile_id,
+                "status": "PENDING",
+                "log_path": log_rel,
+            }
+        )
+        updates: Dict[str, Any] = {
+            "status": "RUNNING",
+            "current_stage": "decompose",
+            "finished_at": None,
+            "error_message": None,
+        }
+        if resolved_override:
+            updates["stage_agents_json"] = json_dumps(stage_agents)
+        self.db.update_run(run_id, **updates)
+        self.submit(
+            run_id,
+            start_stage="decompose",
+            iteration=iteration,
+            extra_instruction=extra_instruction,
+            agent_override=resolved_override,
+            precreated_step_id=new_step_id,
+        )
+        return {
+            "run_id": run_id,
+            "status": "RUNNING",
+            "iteration": iteration,
+            "current_stage": "decompose",
+            "override_agent": resolved_override,
+            "step_id": new_step_id,
         }
 
     async def _action_proceed_next(

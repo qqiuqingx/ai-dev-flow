@@ -16,11 +16,16 @@ from ..db.models import (
     AGENT_STAGES,
     EXECUTION_MODES,
     JIRA_KEY_RE,
+    QUESTION_CATEGORIES,
+    QUESTION_CATEGORY_LABELS,
+    QUESTION_STATUS_LABELS,
     CreateRunRequest,
     RUN_STATUSES,
     CancelRunRequest,
+    SaveDecomposeQARequest,
 )
 from ..db.serializers import (
+    build_decompose_qa_view,
     serialize_run_detail,
     serialize_run_summary,
     serialize_step,
@@ -243,6 +248,72 @@ async def list_runs(
     )
 
 
+def _build_qa_export_markdown(
+    run_row: Dict[str, Any],
+    view: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    *,
+    only_pending: bool,
+    category: Optional[str],
+) -> str:
+    title = run_row.get("title") or run_row["id"]
+    source_key = run_row.get("source_key") or "—"
+    lines: List[str] = [
+        "# 需求拆解待确认清单",
+        "",
+        f"- 需求标题：{title}",
+        f"- Jira 单号：{source_key}",
+        f"- Run ID：`{run_row['id']}`",
+        f"- 拆解 Step：`{view.get('step_id') or '—'}`",
+        f"- 导出范围：{'仅待确认' if only_pending else '全部条目'}"
+        + (f"，分类：{QUESTION_CATEGORY_LABELS.get(category, category)}" if category else ""),
+        f"- 条目数：{len(items)}",
+        "",
+    ]
+    if not items:
+        lines.append("（当前筛选条件下没有待确认条目）")
+        lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    for cat in list(QUESTION_CATEGORIES) + [
+        value
+        for value in {item.get("category") for item in items}
+        if value not in QUESTION_CATEGORIES
+    ]:
+        group = [item for item in items if item.get("category") == cat]
+        if not group:
+            continue
+        lines.append(
+            f"## {QUESTION_CATEGORY_LABELS.get(cat, cat)}（{cat}） · {len(group)} 条"
+        )
+        lines.append("")
+        for item in group:
+            blocking_text = "阻塞" if item.get("blocking") else "非阻塞"
+            header = f"### {item.get('id')} · {blocking_text}"
+            if item.get("owner"):
+                header += f" · 建议确认方：{item['owner']}"
+            if not only_pending:
+                status = item.get("status") or "pending"
+                header += f" · 状态：{QUESTION_STATUS_LABELS.get(status, status)}"
+            lines.append(header)
+            lines.append("")
+            lines.append(f"**问题**：{item.get('question') or ''}")
+            lines.append("")
+            if item.get("recommended_answer"):
+                lines.append(f"**AI 推荐方案**：{item['recommended_answer']}")
+                lines.append("")
+            if item.get("answer"):
+                lines.append(f"**当前答复**：{item['answer']}")
+                lines.append("")
+            lines.append("**答复模板**：")
+            lines.append("")
+            lines.append("- [ ] 已拍板：")
+            lines.append("- [ ] 采纳推荐方案")
+            lines.append("- [ ] 暂缓 / Mock")
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 @router.get("/{run_id}")
 async def get_run(run_id: str, request: Request):
     ctx = AppContext(request)
@@ -250,6 +321,67 @@ async def get_run(run_id: str, request: Request):
     if row is None:
         raise not_found("Run 不存在")
     return ok(serialize_run_detail(ctx.db, row))
+
+
+@router.put("/{run_id}/decompose-qa")
+async def save_decompose_qa(run_id: str, body: SaveDecomposeQARequest, request: Request):
+    ctx = AppContext(request)
+    row = ctx.db.get_run(run_id)
+    if row is None:
+        raise not_found("Run 不存在")
+    if row["status"] != "WAITING_DECOMPOSE_CONFIRM":
+        raise conflict(
+            f"当前状态 {row['status']} 不允许保存拆解 Q&A 草稿",
+            current_status=row["status"],
+        )
+    step_id = body.step_id
+    if step_id is not None:
+        step = ctx.db.get_step(step_id)
+        if (
+            step is None
+            or step["run_id"] != run_id
+            or step["stage"] != "decompose"
+        ):
+            raise not_found(f"拆解 Step 不存在: {step_id}")
+    else:
+        step = ctx.db.find_latest_step(run_id, "decompose")
+        if step is None:
+            raise not_found("尚未生成拆解结果，无法保存 Q&A 草稿")
+        step_id = step["id"]
+    ctx.orchestrator._save_qa_answers(run_id, step_id, body.answers)
+    ctx.db.update_run(run_id)
+    return ok(build_decompose_qa_view(ctx.db, run_id, step))
+
+
+@router.get("/{run_id}/decompose-qa/export")
+async def export_decompose_qa(
+    run_id: str,
+    request: Request,
+    only_pending: bool = Query(default=True),
+    category: Optional[str] = Query(default=None),
+):
+    ctx = AppContext(request)
+    row = ctx.db.get_run(run_id)
+    if row is None:
+        raise not_found("Run 不存在")
+    if category is not None and category not in QUESTION_CATEGORIES:
+        raise validation_error(
+            f"category 只能是 {list(QUESTION_CATEGORIES)}", field="category"
+        )
+    step = ctx.db.find_latest_step(run_id, "decompose")
+    if step is None:
+        raise not_found("尚未生成拆解结果")
+    view = build_decompose_qa_view(ctx.db, run_id, step)
+    selected = [
+        item
+        for item in view["items"]
+        if (not only_pending or item["status"] == "pending")
+        and (category is None or item["category"] == category)
+    ]
+    markdown = _build_qa_export_markdown(
+        row, view, selected, only_pending=only_pending, category=category
+    )
+    return ok({"markdown": markdown, "count": len(selected), "step_id": step["id"]})
 
 
 @router.post("/{run_id}/cancel")

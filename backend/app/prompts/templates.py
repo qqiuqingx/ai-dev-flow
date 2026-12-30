@@ -17,6 +17,16 @@ DECOMPOSE_SCHEMA_HINT = """{
   "affected_files": ["预计涉及的文件路径"],
   "acceptance_criteria": ["验收点"],
   "open_questions": ["需要人工确认的疑问或拍板点（如字段类型/枚举、边界行为、缺失附件或上下游协议）"],
+  "question_items": [
+    {
+      "id": "Q1",
+      "question": "待人工确认的问题原文",
+      "category": "internal_tech | external_contract | business_rule | general",
+      "blocking": true,
+      "recommended_answer": "AI 推荐方案（可为空字符串）",
+      "owner": "建议确认方（如 产品经理 / 音乐总线 / 研发自查）"
+    }
+  ],
   "risks": ["技术、回归、数据或兼容性风险点"]
 }"""
 
@@ -73,9 +83,33 @@ def build_decompose_prompt(
     iteration: int = 1,
     extra_instruction: Optional[str] = None,
     guidelines: Optional[str] = None,
+    previous_decompose: Optional[Dict[str, Any]] = None,
+    qa_resolutions: Optional[List[str]] = None,
 ) -> str:
     extra_block = f"\n附加指令：\n{extra_instruction}\n" if extra_instruction else ""
     guidelines_block = _guidelines_block(guidelines)
+    previous_block = ""
+    if previous_decompose:
+        previous_block = (
+            "\n上一轮拆解结果（用于收敛修改，请在此基础上更新）：\n"
+            + json.dumps(previous_decompose, ensure_ascii=False, indent=2)
+            + "\n"
+        )
+    qa_block = ""
+    if qa_resolutions:
+        resolution_lines = "\n".join(
+            f"- {str(item).strip()}" for item in qa_resolutions if str(item).strip()
+        )
+        if resolution_lines:
+            qa_block = (
+                "\n人工已确认的答复与收敛要求：\n"
+                f"{resolution_lines}\n"
+                "请严格遵守以上已确认结论：\n"
+                "1. 严格采纳已拍板（confirmed）、采纳推荐（adopt_recommended）和暂缓/Mock（deferred）结论，"
+                "据此更新 summary、subtasks、affected_files、acceptance_criteria；\n"
+                "2. 从新一轮 open_questions 和 question_items 中移除已解决的问题，"
+                "仅保留仍需确认的剩余问题或新发现的关键疑问。\n"
+            )
     return f"""STAGE: decompose
 ITERATION: {iteration}
 SOURCE_KEY: {requirement.get('source_key') or ''}
@@ -93,8 +127,9 @@ SOURCE_KEY: {requirement.get('source_key') or ''}
 {json.dumps(requirement.get('comments') or [], ensure_ascii=False)}
 元信息：
 {json.dumps(requirement.get('metadata') or {}, ensure_ascii=False)}
-{guidelines_block}{extra_block}
+{guidelines_block}{previous_block}{qa_block}{extra_block}
 请将需要人工拍板或需求描述不明确的点（如缺失附件、字段类型/默认值、接口边界）单独列入 open_questions，将技术/兼容/回归隐患列入 risks。
+同时为每个待确认点输出 question_items，标注 category（internal_tech / external_contract / business_rule / general）、blocking、recommended_answer 与 owner，并确保 open_questions 与 question_items 一一对应。
 请输出如下结构的 JSON（严格遵守字段类型与枚举）：
 {DECOMPOSE_SCHEMA_HINT}
 

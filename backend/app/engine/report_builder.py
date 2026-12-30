@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..db.database import parse_repo_row
+from ..db.models import QUESTION_CATEGORY_LABELS, QUESTION_STATUS_LABELS
 from ..db.serializers import serialize_run_detail
 from ..utils import json_loads
 
@@ -141,7 +142,39 @@ def build_run_markdown(
         if affected:
             lines.append(f"- 预计涉及文件：{', '.join(f'`{item}`' for item in affected)}")
         open_questions = decompose.get("open_questions") or []
-        if open_questions:
+        qa_items = (detail.get("decompose_qa") or {}).get("items") or []
+        qa_has_answers = any(
+            (item.get("status") or "pending") != "pending"
+            or str(item.get("answer") or "").strip()
+            for item in qa_items
+        )
+        if qa_items and qa_has_answers:
+            lines.append("- 待人工确认点：")
+            lines.append("")
+            lines.append("| ID | 分类 | 阻塞 | 问题 | 状态 | 确认结论 |")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for item in qa_items:
+                category = item.get("category") or "general"
+                status = item.get("status") or "pending"
+                answer = str(item.get("answer") or "").strip()
+                if answer:
+                    conclusion = answer
+                elif status == "adopt_recommended":
+                    conclusion = (
+                        str(item.get("recommended_answer") or "").strip()
+                        or "采纳 AI 推荐方案"
+                    )
+                else:
+                    conclusion = "—"
+                lines.append(
+                    f"| {_cell(item.get('id'))} | "
+                    f"{_cell(QUESTION_CATEGORY_LABELS.get(category, category))} | "
+                    f"{'是' if item.get('blocking') else '否'} | "
+                    f"{_cell(item.get('question'))} | "
+                    f"{_cell(QUESTION_STATUS_LABELS.get(status, status))} | "
+                    f"{_cell(conclusion)} |"
+                )
+        elif open_questions:
             lines.append("- 待人工确认点：")
             for question in open_questions:
                 lines.append(f"  - {question}")

@@ -36,6 +36,7 @@ export type ExecutionMode = "step_by_step" | "pause_after_decompose" | "auto";
 
 export type ActionType =
   | "approve_decompose"
+  | "refine_decompose"
   | "approve_merge"
   | "request_changes"
   | "reject"
@@ -227,6 +228,7 @@ export interface RunDetail extends RunSummary {
   steps: StepSummary[];
   human_actions: HumanAction[];
   latest_decompose?: DecomposeResult | null;
+  decompose_qa?: DecomposeQAView | null;
   latest_gate: GateDecision | null;
   group?: RunGroupBrief | null;
   error_message: string | null;
@@ -239,13 +241,68 @@ export interface Subtask {
   files?: string[];
 }
 
+export type QuestionCategory =
+  | "internal_tech"
+  | "external_contract"
+  | "business_rule"
+  | "general";
+
+export type QuestionAnswerStatus =
+  | "pending"
+  | "confirmed"
+  | "adopt_recommended"
+  | "deferred";
+
+export interface DecomposeQuestionItem {
+  id: string;
+  question: string;
+  category: QuestionCategory;
+  blocking: boolean;
+  recommended_answer: string;
+  owner: string;
+}
+
 export interface DecomposeResult {
   summary: string;
   subtasks: Subtask[];
   affected_files: string[];
   acceptance_criteria: string[];
   open_questions?: string[];
+  question_items?: DecomposeQuestionItem[];
   risks: string[];
+}
+
+export interface DecomposeQAItem {
+  id: string;
+  question: string;
+  category: QuestionCategory;
+  blocking: boolean;
+  recommended_answer: string;
+  owner: string;
+  status: QuestionAnswerStatus;
+  answer: string;
+  updated_at: string | null;
+}
+
+export interface DecomposeQAStats {
+  total: number;
+  pending: number;
+  confirmed: number;
+  adopt_recommended: number;
+  deferred: number;
+  blocking_pending: number;
+}
+
+export interface DecomposeQAView {
+  step_id: string | null;
+  items: DecomposeQAItem[];
+  stats: DecomposeQAStats;
+}
+
+export interface QuestionAnswerInput {
+  question_id: string;
+  status: QuestionAnswerStatus;
+  answer: string;
 }
 
 export interface ReviewQuestion {
@@ -446,6 +503,7 @@ export interface ActionPayload {
   override_agent?: string;
   extra_instruction?: string;
   run_remaining_auto?: boolean;
+  qa_answers?: QuestionAnswerInput[];
 }
 
 export interface RetryStepPayload {

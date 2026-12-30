@@ -255,6 +255,18 @@ SCHEMA_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS decompose_question_answers (
+        run_id TEXT NOT NULL REFERENCES runs(id),
+        step_id TEXT NOT NULL,
+        question_id TEXT NOT NULL,
+        question_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        answer TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, step_id, question_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
@@ -708,6 +720,67 @@ class Database:
         return self.fetchall(
             "SELECT * FROM human_actions WHERE run_id = ? ORDER BY id ASC", (run_id,)
         )
+
+    # ------------------------------------------------------------------
+    # Decompose Q&A 草稿
+    # ------------------------------------------------------------------
+    def list_decompose_qa(
+        self, run_id: str, step_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if step_id is not None:
+            return self.fetchall(
+                """
+                SELECT * FROM decompose_question_answers
+                 WHERE run_id = ? AND step_id = ?
+                 ORDER BY rowid ASC
+                """,
+                (run_id, step_id),
+            )
+        return self.fetchall(
+            """
+            SELECT * FROM decompose_question_answers
+             WHERE run_id = ?
+             ORDER BY rowid ASC
+            """,
+            (run_id,),
+        )
+
+    def upsert_decompose_qa(
+        self,
+        run_id: str,
+        step_id: str,
+        items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        ts = now_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                for item in items:
+                    conn.execute(
+                        """
+                        INSERT INTO decompose_question_answers
+                            (run_id, step_id, question_id, question_text, status, answer, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(run_id, step_id, question_id) DO UPDATE SET
+                            question_text = excluded.question_text,
+                            status = excluded.status,
+                            answer = excluded.answer,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            run_id,
+                            step_id,
+                            str(item["question_id"]),
+                            str(item.get("question_text") or ""),
+                            str(item.get("status") or "pending"),
+                            str(item.get("answer") or ""),
+                            ts,
+                        ),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        return self.list_decompose_qa(run_id, step_id)
 
     # ------------------------------------------------------------------
     # Agent profiles

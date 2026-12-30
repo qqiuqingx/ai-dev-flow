@@ -5,8 +5,132 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from .database import parse_profile_row, parse_repo_row
-from .models import STAGES
+from .models import (
+    QUESTION_ANSWER_STATUSES,
+    QUESTION_CATEGORIES,
+    STAGES,
+)
 from ..utils import json_loads, mask_secrets
+
+
+def _normalize_blocking(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no")
+    return True if value is None else bool(value)
+
+
+def _normalize_category(value: Any) -> str:
+    text = str(value or "general").strip().lower()
+    return text if text in QUESTION_CATEGORIES else "general"
+
+
+def _extract_qa_items(output: Dict[str, Any]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    raw_items = output.get("question_items")
+    if isinstance(raw_items, list) and raw_items:
+        for index, raw in enumerate(raw_items):
+            if isinstance(raw, str):
+                raw = {"question": raw}
+            if not isinstance(raw, dict):
+                continue
+            question = str(raw.get("question") or raw.get("title") or "").strip()
+            if not question:
+                continue
+            item_id = str(raw.get("id") or f"Q{index + 1}").strip() or f"Q{index + 1}"
+            items.append(
+                {
+                    "id": item_id,
+                    "question": question,
+                    "category": _normalize_category(raw.get("category")),
+                    "blocking": _normalize_blocking(raw.get("blocking", True)),
+                    "recommended_answer": str(raw.get("recommended_answer") or "").strip(),
+                    "owner": str(raw.get("owner") or "").strip(),
+                }
+            )
+        return items
+
+    raw_questions = output.get("open_questions")
+    if isinstance(raw_questions, list):
+        for raw in raw_questions:
+            if isinstance(raw, str):
+                text = raw.strip()
+            elif isinstance(raw, dict):
+                primary = (
+                    raw.get("question")
+                    or raw.get("title")
+                    or raw.get("item")
+                    or raw.get("risk")
+                    or raw.get("detail")
+                    or ""
+                )
+                text = str(primary).strip()
+                if not text:
+                    text = str(raw.get("suggestion") or "").strip()
+            else:
+                continue
+            if not text:
+                continue
+            items.append(
+                {
+                    "id": f"Q{len(items) + 1}",
+                    "question": text,
+                    "category": "general",
+                    "blocking": True,
+                    "recommended_answer": "",
+                    "owner": "",
+                }
+            )
+    return items
+
+
+def build_decompose_qa_view(
+    db: Any,
+    run_id: str,
+    decompose_step: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    step = decompose_step or db.find_latest_step(run_id, "decompose")
+    items: List[Dict[str, Any]] = []
+    step_id: Optional[str] = None
+    if step is not None:
+        step_id = step.get("id")
+        parsed = json_loads(step.get("output_json"), {}) or {}
+        base_items = _extract_qa_items(parsed if isinstance(parsed, dict) else {})
+        saved_rows = (
+            db.list_decompose_qa(run_id, step_id)
+            if step_id is not None
+            else []
+        )
+        saved_map = {str(row.get("question_id")): row for row in saved_rows}
+        for base in base_items:
+            saved = saved_map.get(base["id"]) or {}
+            status = str(saved.get("status") or "pending").strip().lower()
+            if status not in QUESTION_ANSWER_STATUSES:
+                status = "pending"
+            items.append(
+                {
+                    **base,
+                    "status": status,
+                    "answer": str(saved.get("answer") or ""),
+                    "updated_at": saved.get("updated_at"),
+                }
+            )
+    stats = {
+        "total": len(items),
+        "pending": sum(1 for item in items if item["status"] == "pending"),
+        "confirmed": sum(1 for item in items if item["status"] == "confirmed"),
+        "adopt_recommended": sum(
+            1 for item in items if item["status"] == "adopt_recommended"
+        ),
+        "deferred": sum(1 for item in items if item["status"] == "deferred"),
+        "blocking_pending": sum(
+            1
+            for item in items
+            if item["status"] == "pending" and item["blocking"]
+        ),
+    }
+    return {"step_id": step_id, "items": items, "stats": stats}
 
 
 def _parse_iso(value: Optional[str]) -> Optional[datetime]:
@@ -110,6 +234,7 @@ def serialize_run_detail(
     if decompose_step is not None and decompose_step.get("output_json"):
         parsed_decompose = json_loads(decompose_step.get("output_json"), None)
         latest_decompose = parsed_decompose if isinstance(parsed_decompose, dict) else None
+    decompose_qa = build_decompose_qa_view(db, row["id"], decompose_step)
     latest_gate = None
     gate_step = db.find_latest_step(row["id"], "gate_eval")
     if gate_step is not None and gate_step.get("output_json"):
@@ -148,6 +273,7 @@ def serialize_run_detail(
             "steps": steps,
             "human_actions": actions,
             "latest_decompose": latest_decompose,
+            "decompose_qa": decompose_qa,
             "latest_gate": latest_gate,
             "group": group_obj,
             "error_message": row.get("error_message"),
