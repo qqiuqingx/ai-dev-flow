@@ -861,6 +861,7 @@ class Orchestrator:
             prev_step = self.db.find_latest_step(run_id, "review", iteration - 1)
             previous_review = json_loads((prev_step or {}).get("output_json"), {}) or None
         human_comments: List[str] = []
+        decompose_comments: List[str] = []
         for action in self.db.list_human_actions(run_id):
             if (
                 action["action"] == "request_changes"
@@ -868,6 +869,10 @@ class Orchestrator:
                 and action.get("comment")
             ):
                 human_comments.append(str(action["comment"]))
+            elif action["action"] == "approve_decompose" and action.get("comment"):
+                text = str(action["comment"]).strip()
+                if text:
+                    decompose_comments.append(text)
         prompt = build_implement_prompt(
             run,
             requirement,
@@ -875,6 +880,7 @@ class Orchestrator:
             iteration,
             previous_review=previous_review,
             human_comments=human_comments,
+            decompose_comments=decompose_comments,
             extra_instruction=extra_instruction,
             guidelines=guidelines,
         )
@@ -1188,7 +1194,12 @@ class Orchestrator:
 
         if action == "approve_decompose":
             return await self._action_approve_decompose(
-                run, comment, edited_decompose, run_remaining_auto
+                run,
+                comment,
+                edited_decompose,
+                run_remaining_auto,
+                override_agent=override_agent or override_implement_agent,
+                extra_instruction=extra_instruction,
             )
         if action == "approve_merge":
             return await self._action_approve_merge(run, comment, strategy)
@@ -1210,12 +1221,24 @@ class Orchestrator:
         comment: Optional[str],
         edited_decompose: Optional[Dict[str, Any]],
         run_remaining_auto: bool = False,
+        *,
+        override_agent: Optional[str] = None,
+        extra_instruction: Optional[str] = None,
     ) -> Dict[str, Any]:
         run_id = run["id"]
         iteration = int(run["iteration"])
         payload: Dict[str, Any] = {}
         if run_remaining_auto:
             payload["run_remaining_auto"] = True
+        stage_agents = json_loads(run.get("stage_agents_json"), {}) or {}
+        resolved_override: Optional[str] = None
+        if override_agent:
+            self._validate_implement_override(override_agent)
+            stage_agents["implement"] = override_agent
+            resolved_override = override_agent
+            payload["override_agent"] = override_agent
+        if extra_instruction:
+            payload["extra_instruction"] = extra_instruction
         if edited_decompose is not None:
             from pydantic import ValidationError
 
@@ -1234,21 +1257,32 @@ class Orchestrator:
         self.db.add_human_action(
             run_id, iteration, "approve_decompose", comment, payload or None
         )
+        from ..utils import json_dumps
+
         updates: Dict[str, Any] = {
             "status": "RUNNING",
             "current_stage": "implement",
             "error_message": None,
         }
+        if resolved_override:
+            updates["stage_agents_json"] = json_dumps(stage_agents)
         if run_remaining_auto:
             updates["execution_mode"] = "auto"
             updates["pause_after_decompose"] = 0
         self.db.update_run(run_id, **updates)
-        self.submit(run_id, start_stage="implement", iteration=iteration)
+        self.submit(
+            run_id,
+            start_stage="implement",
+            iteration=iteration,
+            extra_instruction=extra_instruction,
+            agent_override=resolved_override,
+        )
         return {
             "run_id": run_id,
             "status": "RUNNING",
             "iteration": iteration,
             "current_stage": "implement",
+            "override_agent": resolved_override,
             "run_remaining_auto": bool(run_remaining_auto),
         }
 

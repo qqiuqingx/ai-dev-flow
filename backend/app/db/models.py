@@ -74,6 +74,7 @@ class DecomposeResult(BaseModel):
     subtasks: List[Subtask] = Field(default_factory=list)
     affected_files: List[str] = Field(default_factory=list)
     acceptance_criteria: List[str] = Field(default_factory=list)
+    open_questions: List[str] = Field(default_factory=list)
     risks: List[str] = Field(default_factory=list)
 
     @field_validator("subtasks", mode="before")
@@ -87,6 +88,37 @@ class DecomposeResult(BaseModel):
                 coerced.append({"title": item})
             else:
                 coerced.append(item)
+        return coerced
+
+    @field_validator("open_questions", "risks", mode="before")
+    @classmethod
+    def _coerce_string_items(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return []
+        coerced: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    coerced.append(text)
+            elif isinstance(item, dict):
+                primary = (
+                    item.get("question")
+                    or item.get("title")
+                    or item.get("item")
+                    or item.get("risk")
+                    or item.get("detail")
+                    or ""
+                )
+                extra = item.get("suggestion") or item.get("note") or item.get("impact") or ""
+                text = str(primary).strip()
+                extra_text = str(extra).strip()
+                if text and extra_text:
+                    coerced.append(f"{text}（建议：{extra_text}）")
+                elif text:
+                    coerced.append(text)
+                elif extra_text:
+                    coerced.append(extra_text)
         return coerced
 
 

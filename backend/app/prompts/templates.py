@@ -16,7 +16,8 @@ DECOMPOSE_SCHEMA_HINT = """{
   ],
   "affected_files": ["预计涉及的文件路径"],
   "acceptance_criteria": ["验收点"],
-  "risks": ["风险点"]
+  "open_questions": ["需要人工确认的疑问或拍板点（如字段类型/枚举、边界行为、缺失附件或上下游协议）"],
+  "risks": ["技术、回归、数据或兼容性风险点"]
 }"""
 
 REVIEW_SCHEMA_HINT = """{
@@ -93,6 +94,7 @@ SOURCE_KEY: {requirement.get('source_key') or ''}
 元信息：
 {json.dumps(requirement.get('metadata') or {}, ensure_ascii=False)}
 {guidelines_block}{extra_block}
+请将需要人工拍板或需求描述不明确的点（如缺失附件、字段类型/默认值、接口边界）单独列入 open_questions，将技术/兼容/回归隐患列入 risks。
 请输出如下结构的 JSON（严格遵守字段类型与枚举）：
 {DECOMPOSE_SCHEMA_HINT}
 
@@ -107,6 +109,7 @@ def build_implement_prompt(
     iteration: int,
     previous_review: Optional[Dict[str, Any]] = None,
     human_comments: Optional[List[str]] = None,
+    decompose_comments: Optional[List[str]] = None,
     extra_instruction: Optional[str] = None,
     guidelines: Optional[str] = None,
 ) -> str:
@@ -129,6 +132,11 @@ def build_implement_prompt(
     if guideline_text:
         parts.append("仓库与团队规范（必须遵守）：")
         parts.append(guideline_text)
+        parts.append("")
+    if decompose_comments:
+        parts.append("人工确认拆解说明（含待确认点答复，请严格遵循）：")
+        for comment in decompose_comments:
+            parts.append(f"- {comment}")
         parts.append("")
     if previous_review:
         parts.append("上一轮审查报告：")

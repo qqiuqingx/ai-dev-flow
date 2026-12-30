@@ -14,6 +14,7 @@ import type {
   RunDetail,
   StepSummary,
 } from "../api/types";
+import { DecomposeConfirmBar } from "../components/DecomposeConfirmBar";
 import { DecomposeTab } from "../components/DecomposeTab";
 import { DiffTab } from "../components/DiffTab";
 import { HumanActionsPanel } from "../components/HumanActionsPanel";
@@ -257,7 +258,10 @@ export function RunDetailPage() {
   }
 
   const showDecisionBar = run.status === "WAITING_HUMAN" || run.status === "AUTO_PASSED";
+  const showDecomposeConfirm = run.status === "WAITING_DECOMPOSE_CONFIRM";
   const showStepAdvance = run.status === "WAITING_NEXT_STEP" && Boolean(run.next_stage);
+  const decomposeQuestionCount = run.latest_decompose?.open_questions?.length ?? 0;
+  const decomposeRiskCount = run.latest_decompose?.risks?.length ?? 0;
   const canCleanup =
     run.status !== "RUNNING" && run.status !== "QUEUED" && Boolean(run.worktree_path);
 
@@ -465,6 +469,23 @@ export function RunDetailPage() {
         </div>
       </section>
 
+      {showDecomposeConfirm && (
+        <DecomposeConfirmBar
+          run={run}
+          profiles={profiles}
+          onUpdated={async (switchToLogs) => {
+            if (switchToLogs) {
+              userPickedStepRef.current = false;
+              setSelectedStepId(null);
+              setSelectedIteration(run.iteration);
+              setActiveTab("logs");
+            }
+            await refreshRun();
+          }}
+          onOpenDecomposeTab={() => setActiveTab("decompose")}
+        />
+      )}
+
       {showStepAdvance && (
         <StepAdvanceBar run={run} profiles={profiles} onUpdated={refreshRun} />
       )}
@@ -492,6 +513,16 @@ export function RunDetailPage() {
             onClick={() => setActiveTab("decompose")}
           >
             <IconFile size={15} /> 需求与拆解
+            {decomposeQuestionCount > 0 && (
+              <span className="tab-count-badge tone-amber">
+                {decomposeQuestionCount} 待确认
+              </span>
+            )}
+            {decomposeRiskCount > 0 && (
+              <span className="tab-count-badge tone-red">
+                {decomposeRiskCount} 风险
+              </span>
+            )}
           </button>
           <button
             type="button"

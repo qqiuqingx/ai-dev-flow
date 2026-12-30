@@ -140,12 +140,57 @@ export function DecomposeTab({ run, iteration, onUpdated }: DecomposeTabProps) {
   };
 
   const spec = run.input_spec;
+  const openQuestions = decompose?.open_questions ?? [];
+  const risks = decompose?.risks ?? [];
 
   return (
     <div className="tab-content decompose-tab">
       {error && (
         <div className="alert alert-error">
           <IconAlert size={16} /> {error}
+        </div>
+      )}
+
+      {!loading && decompose && (openQuestions.length > 0 || risks.length > 0) && (
+        <div className="decompose-callout-grid decompose-tab-callout">
+          <div className="decompose-callout-card questions">
+            <div className="decompose-callout-head">
+              <IconAlert size={15} />
+              <strong>待人工确认点</strong>
+              <span className="callout-count">{openQuestions.length}</span>
+            </div>
+            {openQuestions.length > 0 ? (
+              <ul className="callout-list">
+                {openQuestions.map((item, index) => (
+                  <li key={index}>
+                    <span className="callout-index">Q{index + 1}</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="callout-empty">本次拆解未识别出待人工确认点。</p>
+            )}
+          </div>
+          <div className="decompose-callout-card risks">
+            <div className="decompose-callout-head">
+              <IconAlert size={15} />
+              <strong>风险点提示</strong>
+              <span className="callout-count">{risks.length}</span>
+            </div>
+            {risks.length > 0 ? (
+              <ul className="callout-list">
+                {risks.map((item, index) => (
+                  <li key={index}>
+                    <span className="callout-index">R{index + 1}</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="callout-empty">本次拆解未标记显式风险点。</p>
+            )}
+          </div>
         </div>
       )}
 
@@ -279,35 +324,19 @@ export function DecomposeTab({ run, iteration, onUpdated }: DecomposeTabProps) {
                     </div>
                   </div>
                 )}
-                <div className="two-col-sm">
-                  <div className="detail-field">
-                    <span className="detail-label">验收点</span>
-                    {decompose.acceptance_criteria.length > 0 ? (
-                      <ul className="check-list">
-                        {decompose.acceptance_criteria.map((item, index) => (
-                          <li key={index}>
-                            <IconCheck size={14} /> {item}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <span className="muted small">（无）</span>
-                    )}
-                  </div>
-                  <div className="detail-field">
-                    <span className="detail-label">风险提示</span>
-                    {decompose.risks.length > 0 ? (
-                      <ul className="risk-list">
-                        {decompose.risks.map((item, index) => (
-                          <li key={index}>
-                            <IconAlert size={14} /> {item}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <span className="muted small">（无）</span>
-                    )}
-                  </div>
+                <div className="detail-field">
+                  <span className="detail-label">验收点</span>
+                  {decompose.acceptance_criteria.length > 0 ? (
+                    <ul className="check-list">
+                      {decompose.acceptance_criteria.map((item, index) => (
+                        <li key={index}>
+                          <IconCheck size={14} /> {item}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="muted small">（无）</span>
+                  )}
                 </div>
               </>
             )}

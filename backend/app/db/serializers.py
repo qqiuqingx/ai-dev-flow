@@ -105,6 +105,11 @@ def serialize_run_detail(
     data = serialize_run_summary(row)
     steps = [serialize_step(item) for item in db.list_steps(row["id"])]
     actions = [serialize_human_action(item) for item in db.list_human_actions(row["id"])]
+    latest_decompose = None
+    decompose_step = db.find_latest_step(row["id"], "decompose")
+    if decompose_step is not None and decompose_step.get("output_json"):
+        parsed_decompose = json_loads(decompose_step.get("output_json"), None)
+        latest_decompose = parsed_decompose if isinstance(parsed_decompose, dict) else None
     latest_gate = None
     gate_step = db.find_latest_step(row["id"], "gate_eval")
     if gate_step is not None and gate_step.get("output_json"):
@@ -142,6 +147,7 @@ def serialize_run_detail(
             "input_spec": input_spec if isinstance(input_spec, dict) else None,
             "steps": steps,
             "human_actions": actions,
+            "latest_decompose": latest_decompose,
             "latest_gate": latest_gate,
             "group": group_obj,
             "error_message": row.get("error_message"),

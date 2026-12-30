@@ -4319,3 +4319,218 @@ tbody tr:hover {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* --------------------------------------------------------------------------
+ * Decompose confirm bar & prominent open_questions / risks callouts
+ * -------------------------------------------------------------------------- */
+.decompose-confirm-panel {
+  margin: 16px 0;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid #f59e0b;
+  background: linear-gradient(180deg, #fffdf7 0%, #fffbeb 100%);
+  box-shadow: 0 2px 10px rgba(217, 119, 6, 0.08);
+}
+
+.decompose-confirm-panel.has-alerts {
+  border-color: #d97706;
+  box-shadow: 0 4px 14px rgba(217, 119, 6, 0.14);
+}
+
+.decompose-confirm-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.decompose-confirm-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.decompose-confirm-title h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.decompose-confirm-title p {
+  margin: 0;
+}
+
+.decompose-confirm-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #fef3c7;
+  color: #b45309;
+  flex-shrink: 0;
+}
+
+.decompose-confirm-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.decompose-callout-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.decompose-tab-callout {
+  margin-bottom: 16px;
+}
+
+.decompose-callout-card {
+  border-radius: 10px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+}
+
+.decompose-callout-card.questions {
+  border-color: #fbbf24;
+  border-left: 4px solid #d97706;
+  background: #fffdf5;
+}
+
+.decompose-callout-card.risks {
+  border-color: #fca5a5;
+  border-left: 4px solid #dc2626;
+  background: #fff8f8;
+}
+
+.decompose-callout-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  margin-bottom: 10px;
+}
+
+.decompose-callout-card.questions .decompose-callout-head {
+  color: #92400e;
+}
+
+.decompose-callout-card.risks .decompose-callout-head {
+  color: #991b1b;
+}
+
+.callout-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.callout-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.callout-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.callout-index {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.decompose-callout-card.questions .callout-index {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.decompose-callout-card.risks .callout-index {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.callout-empty {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.decompose-confirm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(217, 119, 6, 0.35);
+}
+
+.decompose-confirm-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 12px;
+  align-items: start;
+}
+
+.decompose-confirm-inputs .field {
+  margin-bottom: 0;
+}
+
+.decompose-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tab-count-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.tab-count-badge.tone-amber {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.tab-count-badge.tone-red {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+@media (max-width: 900px) {
+  .decompose-callout-grid,
+  .decompose-confirm-inputs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

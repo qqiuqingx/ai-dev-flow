@@ -140,6 +140,11 @@ def build_run_markdown(
         affected = decompose.get("affected_files") or []
         if affected:
             lines.append(f"- 预计涉及文件：{', '.join(f'`{item}`' for item in affected)}")
+        open_questions = decompose.get("open_questions") or []
+        if open_questions:
+            lines.append("- 待人工确认点：")
+            for question in open_questions:
+                lines.append(f"  - {question}")
         risks = decompose.get("risks") or []
         if risks:
             lines.append("- 风险点：")

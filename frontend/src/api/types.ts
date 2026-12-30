@@ -226,6 +226,7 @@ export interface RunDetail extends RunSummary {
   input_spec: RequirementSpec | null;
   steps: StepSummary[];
   human_actions: HumanAction[];
+  latest_decompose?: DecomposeResult | null;
   latest_gate: GateDecision | null;
   group?: RunGroupBrief | null;
   error_message: string | null;
@@ -243,6 +244,7 @@ export interface DecomposeResult {
   subtasks: Subtask[];
   affected_files: string[];
   acceptance_criteria: string[];
+  open_questions?: string[];
   risks: string[];
 }
 
