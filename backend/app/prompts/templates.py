@@ -1,0 +1,181 @@
+"""拆解 / 实现 / 审查 / 格式修正提示词模板。"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional
+
+OUTPUT_FILE_HINT = (
+    "请将最终的结构化 JSON 结果写入工作区文件 .ai-dev-flow/step_output.json，"
+    "同时在标准输出中打印同样的 JSON 代码块（```json ... ```）。"
+)
+
+DECOMPOSE_SCHEMA_HINT = """{
+  "summary": "拆解摘要",
+  "subtasks": [
+    {"id": "T1", "title": "子任务标题", "description": "说明", "files": ["相关文件路径"]}
+  ],
+  "affected_files": ["预计涉及的文件路径"],
+  "acceptance_criteria": ["验收点"],
+  "risks": ["风险点"]
+}"""
+
+REVIEW_SCHEMA_HINT = """{
+  "summary": "整体审查结论",
+  "risk_score": 0,
+  "requirement_coverage": "complete | partial | none",
+  "questions": [
+    {
+      "id": "Q1",
+      "severity": "blocker | high | medium | low | info",
+      "category": "logic",
+      "file": "文件路径",
+      "line": 1,
+      "title": "问题标题",
+      "detail": "问题详情",
+      "suggestion": "修改建议"
+    }
+  ],
+  "test_gaps": ["测试缺口"],
+  "recommendation": "approve_or_human | human_review | reject"
+}"""
+
+
+def build_decompose_prompt(
+    requirement: Dict[str, Any],
+    iteration: int = 1,
+    extra_instruction: Optional[str] = None,
+) -> str:
+    extra_block = f"\n附加指令：\n{extra_instruction}\n" if extra_instruction else ""
+    return f"""STAGE: decompose
+ITERATION: {iteration}
+SOURCE_KEY: {requirement.get('source_key') or ''}
+
+你是一名资深研发工程师，请对下面的需求进行拆解分析。
+
+需求来源：{requirement.get('source_type')}
+需求标题：{requirement.get('title')}
+需求正文：
+{requirement.get('description') or ''}
+
+验收点：
+{json.dumps(requirement.get('acceptance_criteria') or [], ensure_ascii=False)}
+讨论评论：
+{json.dumps(requirement.get('comments') or [], ensure_ascii=False)}
+元信息：
+{json.dumps(requirement.get('metadata') or {}, ensure_ascii=False)}
+{extra_block}
+请输出如下结构的 JSON（严格遵守字段类型与枚举）：
+{DECOMPOSE_SCHEMA_HINT}
+
+{OUTPUT_FILE_HINT}
+"""
+
+
+def build_implement_prompt(
+    run: Dict[str, Any],
+    requirement: Dict[str, Any],
+    decompose: Optional[Dict[str, Any]],
+    iteration: int,
+    previous_review: Optional[Dict[str, Any]] = None,
+    human_comments: Optional[List[str]] = None,
+    extra_instruction: Optional[str] = None,
+) -> str:
+    parts: List[str] = [
+        "STAGE: implement",
+        f"ITERATION: {iteration}",
+        f"SOURCE_KEY: {run.get('source_key') or ''}",
+        "",
+        "请在当前工作区（独立 Git Worktree）内完成代码修改。",
+        "",
+        f"需求标题：{requirement.get('title')}",
+        "需求正文：",
+        requirement.get("description") or "",
+        "",
+        "需求拆解结果：",
+        json.dumps(decompose or {}, ensure_ascii=False, indent=2),
+        "",
+    ]
+    if previous_review:
+        parts.append("上一轮审查报告：")
+        parts.append(json.dumps(previous_review, ensure_ascii=False, indent=2))
+        parts.append("")
+    if human_comments:
+        parts.append("人工打回意见（本轮必须修复）：")
+        for comment in human_comments:
+            parts.append(f"- {comment}")
+        parts.append("")
+    if extra_instruction:
+        parts.append("附加指令：")
+        parts.append(extra_instruction)
+        parts.append("")
+    parts.append(
+        "要求：\n"
+        "1. 直接在工作区内修改或新增文件完成需求；\n"
+        "2. 修改必须针对上一轮审查问题与人工意见进行增量修复；\n"
+        "3. 完成后可自行 git commit，也可交由系统自动提交；\n"
+        f"4. 如提供结构化输出，请写入 .ai-dev-flow/step_output.json，格式："
+        '{"summary": "实现摘要", "notes": ["说明"], "files_changed": ["文件路径"]}。'
+    )
+    return "\n".join(parts) + "\n"
+
+
+def build_review_prompt(
+    run: Dict[str, Any],
+    requirement: Dict[str, Any],
+    decompose: Optional[Dict[str, Any]],
+    verify_result: Optional[Dict[str, Any]],
+    diff_payload: Optional[Dict[str, Any]],
+    iteration: int,
+    extra_instruction: Optional[str] = None,
+) -> str:
+    diff = diff_payload or {}
+    summary = diff.get("summary") or {}
+    files = diff.get("files") or []
+    patch_text = "\n".join(
+        f"--- {item.get('path')} ({item.get('status')}, +{item.get('insertions', 0)}/-{item.get('deletions', 0)})\n{item.get('patch', '')}"
+        for item in files
+    )
+    extra_block = f"\n附加指令：\n{extra_instruction}\n" if extra_instruction else ""
+    return f"""STAGE: review
+ITERATION: {iteration}
+SOURCE_KEY: {run.get('source_key') or ''}
+
+请作为一名严格的代码审查者，对本次变更进行审查并输出结构化审查报告。
+
+需求标题：{requirement.get('title')}
+需求正文：
+{requirement.get('description') or ''}
+验收点：
+{json.dumps(requirement.get('acceptance_criteria') or [], ensure_ascii=False)}
+拆解结果：
+{json.dumps(decompose or {}, ensure_ascii=False)}
+
+验证命令结果：
+{json.dumps(verify_result or {}, ensure_ascii=False)}
+变更统计：
+{json.dumps(summary, ensure_ascii=False)}
+{extra_block}
+代码 Diff：
+{patch_text}
+
+请输出如下结构的 JSON（严格遵守字段类型与枚举，risk_score 为 0~100 的整数）：
+{REVIEW_SCHEMA_HINT}
+
+{OUTPUT_FILE_HINT}
+"""
+
+
+def build_repair_prompt(stage: str, raw_output: str, error_text: str, schema_hint: str) -> str:
+    return f"""STAGE: {stage}
+FORMAT_REPAIR: true
+
+你的上一次输出不符合要求的结构化 JSON Schema，这是格式修正重试。
+校验错误：
+{error_text}
+
+上一次原始输出（可能被截断）：
+{raw_output[:6000]}
+
+请仅重新输出一个严格符合以下 Schema 的合法 JSON（不要包含多余解释文字，并写入 .ai-dev-flow/step_output.json）：
+{schema_hint}
+"""

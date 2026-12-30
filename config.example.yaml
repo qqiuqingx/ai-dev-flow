@@ -1,0 +1,133 @@
+# ai-dev-flow 示例配置（参考文档：docs/architecture.md / docs/api-contract.md）
+# 实际运行配置保存在 SQLite（data/app.db）中，可通过 Web 看板或 REST API 管理。
+# 本文件仅用于展示默认配置结构与初始化参考，请勿在此写入明文密钥。
+
+agent_profiles:
+  - id: codex-cli
+    name: Codex CLI (本机)
+    adapter_type: cli
+    supported_stages: [decompose, implement, review]
+    config:
+      command: ["codex", "exec", "--full-auto"]
+      stdin_mode: prompt
+      timeout_sec: 900
+      env: {}
+    enabled: true
+
+  - id: claude-cli
+    name: Claude CLI (本机)
+    adapter_type: cli
+    supported_stages: [decompose, implement, review]
+    config:
+      command: ["claude", "-p", "--dangerously-skip-permissions"]
+      stdin_mode: prompt
+      timeout_sec: 900
+      env: {}
+    enabled: true
+
+  - id: agy-cli
+    name: AGY CLI (本机)
+    adapter_type: cli
+    supported_stages: [decompose, implement, review]
+    config:
+      command: ["agy", "--dangerously-skip-permissions", "-p", "{prompt}"]
+      stdin_mode: none
+      timeout_sec: 900
+      env: {}
+    enabled: true
+
+  - id: orca-claude
+    name: Orca Worker · Claude
+    adapter_type: orca
+    supported_stages: [decompose, implement, review]
+    config:
+      agent: claude
+      model: ""
+      effort: ""
+      environment: local
+      on: ""
+      worktree: ""
+      keep_open: false
+      poll_interval_sec: 2.0
+      timeout_sec: 1800
+      orca_bin: ""
+      caller_handle: ""
+    enabled: true
+
+  - id: orca-codex
+    name: Orca Worker · Codex
+    adapter_type: orca
+    supported_stages: [decompose, implement, review]
+    config:
+      agent: codex
+      model: ""
+      effort: ""
+      environment: local
+      on: ""
+      worktree: ""
+      keep_open: false
+      poll_interval_sec: 2.0
+      timeout_sec: 1800
+      orca_bin: ""
+      caller_handle: ""
+    enabled: true
+
+  - id: deepseek-api
+    name: DeepSeek Chat API
+    adapter_type: openai_api
+    supported_stages: [decompose, review]
+    config:
+      base_url: "https://api.deepseek.com/v1"
+      model: "deepseek-reasoner"
+      api_key_env: "DEEPSEEK_API_KEY"
+      temperature: 0.1
+      timeout_sec: 300
+    enabled: true
+
+repos:
+  - id: demo-service
+    name: 示例服务 (demo-service)
+    local_path: "/path/to/workspace/demo-service"
+    default_base_branch: "dev"
+    verify_commands:
+      - "mvn test-compile"
+    sensitive_paths:
+      - "(?i).*datasource.*"
+      - "(?i).*\\.sql$"
+      - "(?i).*jdbc.*"
+      - "(?i).*log.*context.*"
+      - "pom\\.xml$"
+    env:
+      JAVA_HOME: "/Library/Java/JavaVirtualMachines/jdk1.8.0.jdk/Contents/Home"
+
+settings:
+  default_stage_agents:
+    decompose: deepseek-api
+    implement: codex-cli
+    review: claude-cli
+  gate:
+    risk_score_threshold: 25
+    max_changed_files: 15
+    max_changed_lines: 500
+    max_questions: 3
+    block_severities: [blocker, high]
+    default_auto_merge: false
+  notifications:
+    macos_desktop:
+      enabled: true
+    smtp:
+      enabled: false
+      host: ""
+      port: 465
+      username: ""
+      password_env: "SMTP_PASSWORD"
+      to: []
+    webhook:
+      enabled: false
+      url: ""
+  jira:
+    base_url: "http://jira.example.com"
+    no_proxy_hosts: ["jira.example.com"]
+    credential_source: "rbw"
+    rbw_entry: "jira-login"
+    me: ""

@@ -1,0 +1,150 @@
+"""数据库行到 API 响应对象的序列化（含敏感字段掩码）。"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from .database import parse_profile_row, parse_repo_row
+from ..utils import json_loads, mask_secrets
+
+
+def _parse_iso(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def compute_duration_ms(row: Dict[str, Any]) -> Optional[int]:
+    created = _parse_iso(row.get("created_at"))
+    if created is None:
+        return None
+    finished = _parse_iso(row.get("finished_at"))
+    if finished is not None:
+        delta = finished - created
+    else:
+        try:
+            delta = datetime.now().astimezone() - created
+        except TypeError:
+            delta = datetime.now(created.tzinfo) - created
+    return max(0, int(delta.total_seconds() * 1000))
+
+
+def serialize_run_summary(row: Dict[str, Any]) -> Dict[str, Any]:
+    stage_agents = json_loads(row.get("stage_agents_json"), {}) or {}
+    return {
+        "id": row["id"],
+        "source_type": row["source_type"],
+        "source_key": row.get("source_key"),
+        "title": row.get("title") or "",
+        "repo_id": row["repo_id"],
+        "base_branch": row["base_branch"],
+        "feature_branch": row.get("feature_branch"),
+        "status": row["status"],
+        "current_stage": row.get("current_stage"),
+        "iteration": int(row.get("iteration") or 1),
+        "risk_score": row.get("risk_score"),
+        "stage_agents": stage_agents,
+        "duration_ms": compute_duration_ms(row),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "finished_at": row.get("finished_at"),
+    }
+
+
+def serialize_step(row: Dict[str, Any]) -> Dict[str, Any]:
+    metrics = json_loads(row.get("metrics_json"), None)
+    return {
+        "id": row["id"],
+        "stage": row["stage"],
+        "iteration": int(row.get("iteration") or 1),
+        "attempt": int(row.get("attempt") or 1),
+        "agent_profile_id": row.get("agent_profile_id"),
+        "status": row["status"],
+        "metrics": metrics if isinstance(metrics, dict) else None,
+        "error_message": row.get("error_message"),
+        "started_at": row.get("started_at"),
+        "finished_at": row.get("finished_at"),
+    }
+
+
+def serialize_human_action(row: Dict[str, Any]) -> Dict[str, Any]:
+    payload = json_loads(row.get("payload_json"), None)
+    return {
+        "id": row["id"],
+        "iteration": int(row.get("iteration") or 1),
+        "action": row["action"],
+        "comment": row.get("comment"),
+        "payload": payload if isinstance(payload, dict) else None,
+        "created_at": row.get("created_at"),
+    }
+
+
+def serialize_run_detail(
+    db: Any, row: Dict[str, Any]
+) -> Dict[str, Any]:
+    data = serialize_run_summary(row)
+    steps = [serialize_step(item) for item in db.list_steps(row["id"])]
+    actions = [serialize_human_action(item) for item in db.list_human_actions(row["id"])]
+    latest_gate = None
+    gate_step = db.find_latest_step(row["id"], "gate_eval")
+    if gate_step is not None and gate_step.get("output_json"):
+        parsed = json_loads(gate_step.get("output_json"), None)
+        latest_gate = parsed if isinstance(parsed, dict) else None
+    input_spec = json_loads(row.get("input_spec_json"), None)
+    data.update(
+        {
+            "worktree_path": row.get("worktree_path"),
+            "auto_merge": bool(row.get("auto_merge")),
+            "pause_after_decompose": bool(row.get("pause_after_decompose")),
+            "risk_threshold": row.get("risk_threshold"),
+            "input_spec": input_spec if isinstance(input_spec, dict) else None,
+            "steps": steps,
+            "human_actions": actions,
+            "latest_gate": latest_gate,
+            "error_message": row.get("error_message"),
+        }
+    )
+    return data
+
+
+def serialize_profile(row: Dict[str, Any], include_updated_at: bool = True) -> Dict[str, Any]:
+    parsed = parse_profile_row(row)
+    config = mask_secrets(parsed.get("config") or {})
+    data = {
+        "id": parsed["id"],
+        "name": parsed["name"],
+        "adapter_type": parsed["adapter_type"],
+        "supported_stages": parsed["supported_stages"],
+        "config": config,
+        "enabled": parsed["enabled"],
+    }
+    if include_updated_at:
+        data["updated_at"] = parsed.get("updated_at")
+    return data
+
+
+def serialize_repo(row: Dict[str, Any], include_updated_at: bool = True) -> Dict[str, Any]:
+    parsed = parse_repo_row(row)
+    parsed.pop("updated_at", None)
+    if include_updated_at:
+        parsed["updated_at"] = row.get("updated_at")
+    return parsed
+
+
+def serialize_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+    return mask_secrets(settings)
+
+
+def serialize_requirement_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "source_type": spec.get("source_type"),
+        "source_key": spec.get("source_key"),
+        "title": spec.get("title") or "",
+        "description": spec.get("description") or "",
+        "acceptance_criteria": spec.get("acceptance_criteria") or [],
+        "comments": spec.get("comments") or [],
+        "metadata": spec.get("metadata") or {},
+    }
