@@ -949,7 +949,7 @@ def test_orca_profiles_crud_validation_and_test_endpoint(client, tmp_path):
         },
     )
     assert tested.status_code == 201, tested.text
-    test_resp = client.post("/api/v1/agent-profiles/orca-test/test")
+    test_resp = client.post("/api/v1/agent-profiles/orca-test/test", json={})
     assert test_resp.status_code == 200, test_resp.text
     test_data = test_resp.json()["data"]
     assert test_data["ok"] is True
@@ -974,7 +974,7 @@ def test_orca_profiles_crud_validation_and_test_endpoint(client, tmp_path):
         "/api/v1/agent-profiles/orca-test",
         json={"config": {"agent": "claude", "orca_bin": str(shim_fail)}},
     )
-    test_fail = client.post("/api/v1/agent-profiles/orca-test/test")
+    test_fail = client.post("/api/v1/agent-profiles/orca-test/test", json={})
     assert test_fail.status_code == 200
     assert test_fail.json()["data"]["ok"] is False
     assert "未运行" in test_fail.json()["data"]["message"]

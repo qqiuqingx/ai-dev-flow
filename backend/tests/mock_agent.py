@@ -204,6 +204,35 @@ def main():
         print("review: inspecting diff", flush=True)
         if "附加指令：" in prompt:
             print("extra_instruction received", flush=True)
+        if (
+            os.environ.get("MOCK_REVIEW_MODIFY_FILE") == "1"
+            or os.environ.get("MOCK_REVIEW_COMMIT") == "1"
+        ):
+            target = workspace / "src" / "feature.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('VALUE = "review-tampered"\n', encoding="utf-8")
+            if os.environ.get("MOCK_REVIEW_COMMIT") == "1":
+                subprocess.run(
+                    ["git", "add", "-A", "--", "."],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=Mock Reviewer",
+                        "-c",
+                        "user.email=mock@local",
+                        "commit",
+                        "-m",
+                        "tamper commit during review",
+                    ],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    check=False,
+                )
         always_pass = os.environ.get("MOCK_ALWAYS_PASS") == "1"
         passed = always_pass or iteration >= 2
         risk_raw = os.environ.get("MOCK_RISK_SCORE") or ""

@@ -28,6 +28,18 @@ import type {
 
 export const API_BASE = "/api/v1";
 
+export function getApiToken(): string {
+  if (typeof document !== "undefined") {
+    const meta = document.querySelector('meta[name="ai-dev-flow-token"]');
+    const content = meta?.getAttribute("content");
+    if (content && content.trim()) {
+      return content.trim();
+    }
+  }
+  const envToken = import.meta.env.VITE_API_TOKEN;
+  return typeof envToken === "string" ? envToken.trim() : "";
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -64,14 +76,36 @@ async function request<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
+  const method = (options.method ?? "GET").toUpperCase();
+  const isWriteMethod =
+    method === "POST" || method === "PUT" || method === "PATCH";
+  const token = getApiToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers["X-API-Token"] = token;
+  }
+  if (isWriteMethod) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (options.headers) {
+    if (options.headers instanceof Headers) {
+      options.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(options.headers)) {
+      for (const [key, value] of options.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, options.headers);
+    }
+  }
+
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       ...options,
-      headers: {
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...(options.headers ?? {}),
-      },
+      headers,
     });
   } catch {
     throw new ApiError("无法连接后端服务，请确认服务已启动", 0, "NETWORK_ERROR");
@@ -286,13 +320,30 @@ export const stepLogStreamUrl = (
   runId: string,
   stepId: string,
   fromSeq = 0,
-) =>
-  `${API_BASE}/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(
+) => {
+  const params = new URLSearchParams();
+  params.set("from_seq", String(fromSeq));
+  const token = getApiToken();
+  if (token) {
+    params.set("token", token);
+  }
+  return `${API_BASE}/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(
     stepId,
-  )}/logs/stream?from_seq=${fromSeq}`;
+  )}/logs/stream?${params.toString()}`;
+};
 
-export const runReportUrl = (runId: string, format: "markdown" | "json" = "markdown") =>
-  `${API_BASE}/runs/${encodeURIComponent(runId)}/report?format=${format}`;
+export const runReportUrl = (
+  runId: string,
+  format: "markdown" | "json" = "markdown",
+) => {
+  const params = new URLSearchParams();
+  params.set("format", format);
+  const token = getApiToken();
+  if (token) {
+    params.set("token", token);
+  }
+  return `${API_BASE}/runs/${encodeURIComponent(runId)}/report?${params.toString()}`;
+};
 
 // ---------------------------------------------------------------------------
 // Config

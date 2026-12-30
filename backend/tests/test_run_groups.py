@@ -292,7 +292,8 @@ def test_legacy_sqlite_migration_phase2_columns_and_tables(data_dir):
     finally:
         conn.close()
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        client.headers.update({"X-API-Token": app.state.api_token})
         repos = client.get("/api/v1/repos").json()["data"]["items"]
         legacy_repo = next(item for item in repos if item["id"] == "legacy-repo")
         assert legacy_repo["repo_guidelines"] == ""

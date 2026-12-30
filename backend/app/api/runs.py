@@ -161,7 +161,9 @@ async def create_run(body: CreateRunRequest, request: Request):
     if repo_row is None:
         raise not_found(f"仓库不存在: {body.repo_id}")
     repo = parse_repo_row(repo_row)
-    if not git_manager.validate_git_repo(repo["local_path"], raise_error=False):
+    if not await asyncio.to_thread(
+        git_manager.validate_git_repo, repo["local_path"], False
+    ):
         raise precondition_failed(
             f"目标仓库路径无效或不是 Git 仓库根目录: {repo['local_path']}",
             field="repo_id",
@@ -169,7 +171,9 @@ async def create_run(body: CreateRunRequest, request: Request):
     if body.base_branch is not None and len(body.base_branch) == 0:
         raise validation_error("base_branch 不能为空字符串", field="base_branch")
     base_branch = body.base_branch or repo["default_base_branch"]
-    if not git_manager.branch_exists(repo["local_path"], base_branch):
+    if not await asyncio.to_thread(
+        git_manager.branch_exists, repo["local_path"], base_branch
+    ):
         raise precondition_failed(
             f"基准分支不存在: {base_branch}", field="base_branch"
         )
@@ -443,6 +447,8 @@ async def get_artifact(
         diff = output.get("diff") or {}
         content: Dict[str, Any] = dict(verify)
         content["diff_summary"] = diff.get("summary") or {}
+        content["head_commit"] = output.get("head_commit") or diff.get("head_commit")
+        content["dirty_files"] = output.get("dirty_files") or []
     else:
         content = output
     return ok(
@@ -480,6 +486,7 @@ async def get_diff(
         {
             "base_branch": diff.get("base_branch"),
             "feature_branch": diff.get("feature_branch"),
+            "head_commit": diff.get("head_commit"),
             "commits": diff.get("commits") or [],
             "summary": diff.get("summary") or {},
             "files": files,

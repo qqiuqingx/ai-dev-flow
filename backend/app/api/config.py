@@ -1,6 +1,7 @@
 """配置管理接口：Agent Profiles、仓库注册与全局门禁 / 通知 / Jira 设置。"""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shlex
@@ -358,14 +359,16 @@ async def test_agent_profile(profile_id: str, request: Request):
 # ---------------------------------------------------------------------------
 # Repos
 # ---------------------------------------------------------------------------
-def _validate_repo_data(data: Dict[str, Any]) -> Dict[str, Any]:
+async def _validate_repo_data(data: Dict[str, Any]) -> Dict[str, Any]:
     repo_id = str(data.get("id") or "")
     if not re.fullmatch(PROFILE_ID_RE, repo_id):
         raise validation_error("id 必须匹配 ^[a-z0-9][a-z0-9_-]{1,63}$", field="id")
     name = _require_non_empty_str(data.get("name"), "name", 200)
     local_path = _require_non_empty_str(data.get("local_path"), "local_path", 1000)
     resolved_path = str(Path(local_path).expanduser())
-    if not git_manager.validate_git_repo(resolved_path, raise_error=False):
+    if not await asyncio.to_thread(
+        git_manager.validate_git_repo, resolved_path, False
+    ):
         raise precondition_failed(
             f"local_path 必须是存在的合法 Git 仓库根目录: {local_path}",
             field="local_path",
@@ -451,7 +454,7 @@ def _validate_repo_data(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _build_repo_data(
+async def _build_repo_data(
     payload: RepoPayload, existing: Optional[Dict[str, Any]], repo_id: str
 ) -> Dict[str, Any]:
     base = dict(existing or {})
@@ -469,7 +472,7 @@ def _build_repo_data(
     ):
         value = getattr(payload, field)
         merged[field] = value if value is not None else base.get(field)
-    return _validate_repo_data(merged)
+    return await _validate_repo_data(merged)
 
 
 @router.get("/repos")
@@ -488,7 +491,7 @@ async def create_repo(payload: RepoPayload, request: Request):
         raise validation_error("id 必须匹配 ^[a-z0-9][a-z0-9_-]{1,63}$", field="id")
     if ctx.db.get_repo(repo_id) is not None:
         raise conflict(f"仓库 ID 已存在: {repo_id}", repo_id=repo_id)
-    data = _build_repo_data(payload, None, repo_id)
+    data = await _build_repo_data(payload, None, repo_id)
     row = ctx.db.create_repo(data)
     return ok(serialize_repo(row), message="created", status_code=201)
 
@@ -502,7 +505,7 @@ async def update_repo(repo_id: str, payload: RepoPayload, request: Request):
     if payload.id is not None and payload.id != repo_id:
         raise validation_error("请求体 id 与路径参数不一致", field="id")
     existing = parse_repo_row(row)
-    data = _build_repo_data(payload, existing, repo_id)
+    data = await _build_repo_data(payload, existing, repo_id)
     updated = ctx.db.update_repo(repo_id, data)
     return ok(serialize_repo(updated or row))
 

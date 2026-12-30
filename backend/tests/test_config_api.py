@@ -159,7 +159,7 @@ def test_agent_profile_crud_and_validation(client):
     assert update.json()["data"]["name"] == "Custom CLI v2"
     assert update.json()["data"]["config"]["command"] == ["echo", "hi"]
 
-    test_result = client.post("/api/v1/agent-profiles/custom-cli/test")
+    test_result = client.post("/api/v1/agent-profiles/custom-cli/test", json={})
     assert test_result.status_code == 200
     # echo 不存在于 PATH 时 ok=false，但响应仍为 OK 包裹
     assert "ok" in test_result.json()["data"]
@@ -169,7 +169,7 @@ def test_agent_profile_crud_and_validation(client):
     assert client.put(
         "/api/v1/agent-profiles/custom-cli", json={"name": "missing"}
     ).status_code == 404
-    assert client.post("/api/v1/agent-profiles/custom-cli/test").status_code == 404
+    assert client.post("/api/v1/agent-profiles/custom-cli/test", json={}).status_code == 404
 
 
 def test_secret_masking_on_read(client, data_dir):

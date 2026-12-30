@@ -27,7 +27,8 @@ def data_dir(tmp_path):
 @pytest.fixture
 def client(data_dir):
     application = create_app(data_dir)
-    with TestClient(application) as test_client:
+    with TestClient(application, base_url="http://127.0.0.1") as test_client:
+        test_client.headers.update({"X-API-Token": application.state.api_token})
         response = test_client.put(
             "/api/v1/settings",
             json={

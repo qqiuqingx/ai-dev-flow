@@ -30,6 +30,8 @@ STREAM_FORMATS = (
 STREAM_READ_LIMIT = 16 * 1024 * 1024
 STREAM_READ_CHUNK = 64 * 1024
 LONG_ARG_REDACT_LEN = 200
+CLI_PROMPT_ARG_MAX_CHARS = 32_768
+PROMPT_FALLBACK_REL_PATH = ".ai-dev-flow/step_prompt.md"
 
 
 def _summarize_value(value: Any, max_len: int = 140) -> str:
@@ -751,6 +753,29 @@ class CLIAdapter(BaseAgentAdapter):
         output_file = workspace_dir / ".ai-dev-flow" / "step_output.json"
         output_file.parent.mkdir(parents=True, exist_ok=True)
 
+        has_prompt_placeholder = any("{prompt}" in str(item) for item in command)
+        prompt_arg_value = prompt
+        prompt_file = workspace_dir / PROMPT_FALLBACK_REL_PATH
+        if has_prompt_placeholder and len(prompt) > CLI_PROMPT_ARG_MAX_CHARS:
+            prompt_file.parent.mkdir(parents=True, exist_ok=True)
+            prompt_file.write_text(prompt, encoding="utf-8")
+            prompt_arg_value = (
+                f"完整提示词因长度限制已写入工作区文件 {PROMPT_FALLBACK_REL_PATH}"
+                f"（共 {len(prompt)} 字符）。请先读取该文件，并严格按其中要求执行。"
+            )
+            log_sink.write(
+                "system",
+                f"Prompt 长度 {len(prompt)} 超过命令行安全阈值 {CLI_PROMPT_ARG_MAX_CHARS}，"
+                f"已落盘到 {prompt_file} 并改用短引导参数，避免 ARG_MAX 超限",
+                "info",
+            )
+        else:
+            # 清理上一次落盘的残留提示词，避免短 prompt / 无占位符场景误读旧文件
+            try:
+                prompt_file.unlink()
+            except OSError:
+                pass
+
         args: List[str] = []
         prompt_arg_indices: set = set()
         for item in command:
@@ -759,7 +784,7 @@ class CLIAdapter(BaseAgentAdapter):
                 prompt_arg_indices.add(len(args))
             arg = arg.replace("{workspace}", str(workspace_dir))
             arg = arg.replace("{output_file}", str(output_file))
-            arg = arg.replace("{prompt}", prompt)
+            arg = arg.replace("{prompt}", prompt_arg_value)
             args.append(arg)
 
         env = os.environ.copy()

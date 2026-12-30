@@ -1,7 +1,7 @@
 """Pydantic 数据模型：结构化产物 Schema、API 请求体模型与状态枚举。"""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -51,6 +51,8 @@ ACTION_TYPES = (
 EXECUTION_MODES = ("step_by_step", "pause_after_decompose", "auto")
 ADAPTER_TYPES = ("cli", "openai_api", "orca")
 SEVERITY_LEVELS = ("blocker", "high", "medium", "low", "info")
+REQUIREMENT_COVERAGES = ("complete", "partial", "none")
+REVIEW_RECOMMENDATIONS = ("approve_or_human", "human_review", "reject")
 
 QUESTION_CATEGORIES = ("internal_tech", "external_contract", "business_rule", "general")
 QUESTION_ANSWER_STATUSES = ("pending", "confirmed", "adopt_recommended", "deferred")
@@ -264,8 +266,10 @@ class Question(BaseModel):
     @field_validator("severity", mode="before")
     @classmethod
     def _normalize_severity(cls, value: Any) -> str:
-        text = str(value or "medium").strip().lower()
-        return text if text in SEVERITY_LEVELS else "medium"
+        # Fail-closed：任何未知严重度（包括 critical/severe/空值）一律按 blocker 处理，
+        # 避免被静默降级后绕过 block_severities 门禁。
+        text = str(value or "").strip().lower()
+        return text if text in SEVERITY_LEVELS else "blocker"
 
 
 class ChecklistItemResult(BaseModel):
@@ -283,15 +287,55 @@ class ChecklistItemResult(BaseModel):
 
 
 class ReviewReport(BaseModel):
+    """审查报告 Schema：关键字段必填且枚举受限，缺字段/无效结构必须校验失败（fail-closed）。"""
+
     model_config = ConfigDict(extra="ignore")
 
-    summary: str = ""
-    risk_score: int = Field(default=0, ge=0, le=100)
-    requirement_coverage: str = "unknown"
+    summary: str
+    risk_score: int = Field(ge=0, le=100)
+    requirement_coverage: Literal["complete", "partial", "none"]
     questions: List[Question] = Field(default_factory=list)
     test_gaps: List[str] = Field(default_factory=list)
-    recommendation: str = "human_review"
+    recommendation: Literal["approve_or_human", "human_review", "reject"]
     checklist_results: List[ChecklistItemResult] = Field(default_factory=list)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _require_non_empty_summary(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("summary 必须为非空字符串")
+        return value
+
+    @field_validator("risk_score", mode="before")
+    @classmethod
+    def _validate_risk_score(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("risk_score 必须为 0~100 的整数")
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError("risk_score 必须为 0~100 的整数")
+            return int(value)
+        return value
+
+    @field_validator("requirement_coverage", mode="before")
+    @classmethod
+    def _validate_requirement_coverage(cls, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text not in REQUIREMENT_COVERAGES:
+            raise ValueError(
+                f"requirement_coverage 只能是 {list(REQUIREMENT_COVERAGES)}"
+            )
+        return text
+
+    @field_validator("recommendation", mode="before")
+    @classmethod
+    def _validate_recommendation(cls, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        if text not in REVIEW_RECOMMENDATIONS:
+            raise ValueError(
+                f"recommendation 只能是 {list(REVIEW_RECOMMENDATIONS)}"
+            )
+        return text
 
 
 class ImplementSummary(BaseModel):

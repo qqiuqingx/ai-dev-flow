@@ -580,3 +580,76 @@ def test_codex_agent_message_only_appends_on_completed(tmp_path):
     assert sink.by_stream("stdout") == ["dup final"]
     assert result.tokens == 3
 
+
+
+def test_cli_adapter_long_prompt_falls_back_to_workspace_file(tmp_path):
+    from app.adapters.agents.cli import CLI_PROMPT_ARG_MAX_CHARS
+
+    workspace = tmp_path / "ws-long-prompt"
+    workspace.mkdir()
+    script = tmp_path / "capture_argv.py"
+    script.write_text(
+        "import json, os, pathlib, sys\n"
+        "out = pathlib.Path(os.environ['CAPTURE_FILE'])\n"
+        "out.write_text(json.dumps({'argv': sys.argv[1:]}), encoding='utf-8')\n"
+        "print('captured', flush=True)\n",
+        encoding="utf-8",
+    )
+    capture_file = tmp_path / "argv.json"
+    big_prompt = "P" * (CLI_PROMPT_ARG_MAX_CHARS + 5000)
+    adapter = CLIAdapter(
+        {
+            "command": [sys.executable, str(script), "{prompt}"],
+            "stdin_mode": "none",
+            "timeout_sec": 30,
+            "env": {"CAPTURE_FILE": str(capture_file)},
+        }
+    )
+    sink = RecordingSink()
+    result = _run_adapter(adapter, big_prompt, workspace, sink)
+    assert result.ok is True
+
+    prompt_file = workspace / ".ai-dev-flow" / "step_prompt.md"
+    assert prompt_file.exists()
+    assert prompt_file.read_text(encoding="utf-8") == big_prompt
+
+    argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+    assert len(argv) == 1
+    assert len(argv[0]) < 500
+    assert ".ai-dev-flow/step_prompt.md" in argv[0]
+    assert any("超过命令行安全阈值" in text for text in sink.texts)
+
+
+def test_cli_adapter_cleans_stale_step_prompt_file_when_not_needed(tmp_path):
+    workspace = tmp_path / "ws-clean-prompt"
+    workspace.mkdir()
+    script = tmp_path / "ok_agent.py"
+    script.write_text("print('ok', flush=True)\n", encoding="utf-8")
+    stale = workspace / ".ai-dev-flow" / "step_prompt.md"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+
+    # 短 prompt + 含 {prompt} 占位符：不落盘，且清理残留文件
+    stale.write_text("stale prompt from previous step", encoding="utf-8")
+    adapter = CLIAdapter(
+        {
+            "command": [sys.executable, str(script), "{prompt}"],
+            "stdin_mode": "none",
+            "timeout_sec": 30,
+        }
+    )
+    result = _run_adapter(adapter, "short prompt", workspace, RecordingSink())
+    assert result.ok is True
+    assert not stale.exists()
+
+    # 无 {prompt} 占位符 + 超长 prompt：同样不落盘并清理残留
+    stale.write_text("stale prompt from previous step", encoding="utf-8")
+    adapter2 = CLIAdapter(
+        {
+            "command": [sys.executable, str(script)],
+            "stdin_mode": "none",
+            "timeout_sec": 30,
+        }
+    )
+    result2 = _run_adapter(adapter2, "X" * 40000, workspace, RecordingSink())
+    assert result2.ok is True
+    assert not stale.exists()

@@ -1,14 +1,16 @@
 """FastAPI 入口：应用装配、统一异常处理、路由注册与前端静态资源托管钩子。"""
 from __future__ import annotations
 
+import html
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -18,6 +20,11 @@ from .db.database import Database
 from .engine.log_store import LogStore
 from .engine.orchestrator import Orchestrator
 from .errors import ApiError
+from .security import (
+    generate_api_token,
+    install_security_middleware,
+    write_token_file,
+)
 
 logger = logging.getLogger("ai_dev_flow")
 
@@ -68,12 +75,36 @@ def _validation_details(exc: RequestValidationError) -> Dict[str, Any]:
     return {"message": messages[0] if messages else "请求参数校验失败", "details": details}
 
 
-def create_app(data_dir: Optional[Path] = None) -> FastAPI:
+def _render_index_html(index_path: Path, token: str) -> str:
+    html_text = index_path.read_text(encoding="utf-8")
+    if 'name="ai-dev-flow-token"' in html_text:
+        return html_text
+    meta_tag = (
+        '<meta name="ai-dev-flow-token" content="'
+        + html.escape(token, quote=True)
+        + '">'
+    )
+    head_match = re.search(r"<head[^>]*>", html_text, re.IGNORECASE)
+    if head_match:
+        insert_at = head_match.end()
+        return html_text[:insert_at] + "\n    " + meta_tag + html_text[insert_at:]
+    return meta_tag + "\n" + html_text
+
+
+def create_app(
+    data_dir: Optional[Path] = None, allow_test_host: bool = False
+) -> FastAPI:
     app_config = AppConfig(data_dir)
     app_config.ensure_dirs()
     db = Database(app_config.db_path)
     log_store = LogStore(app_config.logs_dir)
     orchestrator = Orchestrator(db, log_store, app_config)
+    api_token = generate_api_token()
+    token_path = write_token_file(app_config.data_dir, api_token)
+    logger.info(
+        "本地 API Token 已就绪（写入 %s，可通过 X-API-Token / Authorization: Bearer 鉴权）",
+        token_path,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -94,6 +125,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.db = db
     app.state.log_store = log_store
     app.state.orchestrator = orchestrator
+    app.state.api_token = api_token
+
+    install_security_middleware(app, allow_test_host=allow_test_host)
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
@@ -154,6 +188,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 name="frontend-assets",
             )
 
+        index_file = dist_dir / "index.html"
+
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_frontend(full_path: str):
             if full_path.startswith("api/") or full_path == "api":
@@ -163,9 +199,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 candidate.relative_to(dist_dir.resolve())
             except ValueError:
                 raise HTTPException(status_code=404, detail="Not Found")
-            if full_path and candidate.exists() and candidate.is_file():
+            if (
+                full_path
+                and candidate.exists()
+                and candidate.is_file()
+                and candidate != index_file.resolve()
+            ):
                 return FileResponse(str(candidate))
-            return FileResponse(str(dist_dir / "index.html"))
+            rendered = _render_index_html(index_file, api_token)
+            return HTMLResponse(
+                content=rendered,
+                headers={"Cache-Control": "no-store"},
+            )
 
     return app
 

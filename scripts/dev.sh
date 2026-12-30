@@ -39,8 +39,14 @@ case "$MODE" in
     if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
       (cd "$FRONTEND_DIR" && npm install --no-audit --no-fund)
     fi
+    if [ -z "${AI_DEV_FLOW_API_TOKEN:-}" ]; then
+      AI_DEV_FLOW_API_TOKEN="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_urlsafe(32))')"
+      export AI_DEV_FLOW_API_TOKEN
+    fi
+    export VITE_API_TOKEN="$AI_DEV_FLOW_API_TOKEN"
     echo "启动后端 API: http://127.0.0.1:8000"
     echo "启动 Vite 热更新前端: http://127.0.0.1:5173 (代理 /api -> 127.0.0.1:8000)"
+    echo "已为本机开发模式配置 API Token（AI_DEV_FLOW_API_TOKEN / VITE_API_TOKEN）"
     cd "$BACKEND_DIR"
     "$PYTHON_BIN" -m uvicorn app.main:app --host 127.0.0.1 --port "${AI_DEV_FLOW_DEV_API_PORT:-8000}" &
     BACKEND_PID=$!
@@ -64,7 +70,7 @@ case "$MODE" in
     echo "  dev          并行启动后端 8000 与 Vite 热更新开发服务 5173"
     echo "  build        仅构建前端到 frontend/dist"
     echo "  test         运行后端 pytest 测试"
-    echo "环境变量: AI_DEV_FLOW_HOST / AI_DEV_FLOW_PORT / AI_DEV_FLOW_DATA_DIR / AI_DEV_FLOW_SKIP_FRONTEND_BUILD"
+    echo "环境变量: AI_DEV_FLOW_HOST / AI_DEV_FLOW_PORT / AI_DEV_FLOW_DATA_DIR / AI_DEV_FLOW_SKIP_FRONTEND_BUILD / AI_DEV_FLOW_API_TOKEN"
     exit 1
     ;;
 esac

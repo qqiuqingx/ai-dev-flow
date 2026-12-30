@@ -87,6 +87,9 @@ cd backend && .venv/bin/python -m uvicorn app.main:app --reload --port 8000
 | `AI_DEV_FLOW_DATA_DIR` | `<repo>/data` | SQLite、日志、Worktree 根目录 |
 | `AI_DEV_FLOW_MAX_CONCURRENCY` | `2` | 流水线并发度信号量 |
 | `AI_DEV_FLOW_HOST` / `AI_DEV_FLOW_PORT` | `127.0.0.1` / `8000` | `scripts/dev.sh` 监听地址 |
+| `AI_DEV_FLOW_API_TOKEN` | 启动时随机生成 | 本地 API Token；写入 `data/.api_token`（`0o600`），`scripts/dev.sh dev` 下同时注入前端 `VITE_API_TOKEN` |
+| `AI_DEV_FLOW_ALLOWED_HOSTS` | 仅本机 | 逗号分隔的额外允许 Host（默认仅 `127.0.0.1` / `localhost` / `[::1]`） |
+| `AI_DEV_FLOW_ALLOWED_ORIGINS` | 仅本机来源 | 逗号分隔的额外允许 `Origin` |
 
 默认初始化 `agent_profiles`：`codex-cli`、`claude-cli`、`agy-cli`、`orca-claude`、`orca-codex`、`deepseek-api`（`api_key_env: DEEPSEEK_API_KEY`，不保存明文密钥）；
 默认 `settings` 与 `config.example.yaml` / `docs/api-contract.md` 7.3 一致。
@@ -130,3 +133,11 @@ cd backend
    - `orca-*` Profile 需在 Orca 终端或 Orca 会话中启动后端（环境携带 `ORCA_TERMINAL_HANDLE` 或 `ORCA_AGENT_SESSION_ID`），由 CLI 自动识别调用者身份；如需覆盖可在 `config.caller_handle` 显式指定，留空表示自动识别。
    - `POST /api/v1/runs` 省略 `auto_merge` 时继承全局 `settings.gate.default_auto_merge`；显式传入 `true` / `false` 可覆盖。
    - `rbw get --full` 多行凭证（首行密码 + `Username:`/`User:` 元数据行）与环境变量回退均已支持。
+
+## 安全说明
+
+- **本地 API 防护**：后端仅面向本机使用，所有请求强制校验 Host（默认仅 `127.0.0.1` / `localhost` / `[::1]`，可用 `AI_DEV_FLOW_ALLOWED_HOSTS` 扩展）与 Origin（拒绝跨站来源，可用 `AI_DEV_FLOW_ALLOWED_ORIGINS` 扩展）；`/api/v1/*` 的 `POST`/`PUT`/`PATCH` 必须使用 `Content-Type: application/json`。
+- **启动 Token 鉴权**：每次启动生成随机 Token（或使用 `AI_DEV_FLOW_API_TOKEN`），写入 `data/.api_token`（权限 `0o600`）并注入托管的 `frontend/dist/index.html`。除 `/api/v1/health` 与静态资源外，API 请求需携带 `X-API-Token: <token>` 或 `Authorization: Bearer <token>`；仅日志 SSE 流与报告下载接口额外允许 `?token=<token>`（或同源 cookie）。`scripts/dev.sh dev` 会自动为后端与 Vite 生成并导出同一个 Token。
+- **Worktree 不是 OS 沙箱**：Worktree 仅隔离代码目录与分支，Agent / 验证命令仍以当前系统用户权限运行，能够读取本机文件与环境变量。请勿在不信任的仓库或需求来源上运行高风险 Agent；`--dangerously-skip-permissions` 与 `auto_merge` 会放大风险，建议在高风险环境下关闭 `auto_merge`（`settings.gate.default_auto_merge: false`）、审慎选择 CLI Profile，并在受限账号或容器内执行。
+- **提示注入缓解**：外部需求数据（Jira / 手工输入）在提示词中被包裹在 `<untrusted_requirement_data>` 边界内并统一转义伪造标签，同时声明其不是系统指令；审查报告与门禁采用 fail-closed 策略，缺少关键字段、未知严重度、未配置验证命令、非 complete 覆盖率或非 approve 建议都会转人工确认。
+- **合并锁定**：`verify_diff` 阶段锁定 `head_commit`，`review` 阶段若改动工作区或提交记录将直接失败；合并只针对已验证并完成审查的确切 commit SHA，避免审查后被篡改的代码被合并。

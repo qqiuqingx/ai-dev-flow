@@ -1,6 +1,7 @@
 """多仓库联动任务组（RunGroup）接口：跨仓需求批量创建、列表与聚合进度。"""
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any, Dict, List, Optional
 
@@ -20,7 +21,7 @@ from ..errors import not_found, precondition_failed, validation_error
 router = APIRouter(prefix="/api/v1/run-groups", tags=["run-groups"])
 
 
-def _validate_group_request(
+async def _validate_group_request(
     ctx: AppContext, body: CreateRunGroupRequest
 ) -> Dict[str, Any]:
     if body.source_type not in ("jira", "manual"):
@@ -112,7 +113,9 @@ def _validate_group_request(
         if repo_row is None:
             raise not_found(f"仓库不存在: {repo_id}")
         repo = parse_repo_row(repo_row)
-        if not git_manager.validate_git_repo(repo["local_path"], raise_error=False):
+        if not await asyncio.to_thread(
+            git_manager.validate_git_repo, repo["local_path"], False
+        ):
             raise precondition_failed(
                 f"目标仓库路径无效或不是 Git 仓库根目录: {repo['local_path']}",
                 field=f"repos[{index}].repo_id",
@@ -123,7 +126,9 @@ def _validate_group_request(
                 field=f"repos[{index}].base_branch",
             )
         base_branch = item.base_branch or repo["default_base_branch"]
-        if not git_manager.branch_exists(repo["local_path"], base_branch):
+        if not await asyncio.to_thread(
+            git_manager.branch_exists, repo["local_path"], base_branch
+        ):
             raise precondition_failed(
                 f"基准分支不存在: {base_branch}",
                 field=f"repos[{index}].base_branch",
@@ -155,7 +160,7 @@ def _validate_group_request(
 async def create_run_group(body: CreateRunGroupRequest, request: Request):
     ctx = AppContext(request)
     # 先完成全部仓库 / 分支 / Agent 校验，全部合法后再落库，避免产生半截脏数据
-    data = _validate_group_request(ctx, body)
+    data = await _validate_group_request(ctx, body)
 
     group_id = ctx.db.next_group_id()
     group_row = ctx.db.create_run_group(

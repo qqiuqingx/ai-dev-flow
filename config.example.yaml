@@ -1,6 +1,9 @@
 # ai-dev-flow 示例配置（参考文档：docs/architecture.md / docs/api-contract.md）
 # 实际运行配置保存在 SQLite（data/app.db）中，可通过 Web 看板或 REST API 管理。
 # 本文件仅用于展示默认配置结构与初始化参考，请勿在此写入明文密钥。
+# 安全提示：Worktree 仅隔离代码目录，并非 OS 沙箱；--dangerously-skip-permissions 与 auto_merge
+# 会放大可信边界风险，高风险环境下请关闭 auto_merge 并审慎配置 CLI Agent。
+# 本地 API 启动时会生成随机 Token（data/.api_token，0o600），可通过环境变量 AI_DEV_FLOW_API_TOKEN 指定。
 
 agent_profiles:
   - id: codex-cli
@@ -19,6 +22,7 @@ agent_profiles:
     adapter_type: cli
     supported_stages: [decompose, implement, review]
     config:
+      # 注意：--dangerously-skip-permissions 会跳过 CLI 自身权限确认，仅应在受信任仓库中使用
       command: ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
       stdin_mode: prompt
       timeout_sec: 900
@@ -30,6 +34,7 @@ agent_profiles:
     adapter_type: cli
     supported_stages: [decompose, implement, review]
     config:
+      # 注意：--dangerously-skip-permissions 会跳过 CLI 自身权限确认，仅应在受信任仓库中使用
       command: ["agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "-p", "{prompt}"]
       stdin_mode: none
       timeout_sec: 900
@@ -122,6 +127,7 @@ settings:
     max_changed_lines: 500
     max_questions: 3
     block_severities: [blocker, high]
+    # 自动合并仅应在受信任仓库中开启；未配置验证命令时门禁会强制转人工确认
     default_auto_merge: false
   notifications:
     macos_desktop:

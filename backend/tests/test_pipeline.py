@@ -1,4 +1,7 @@
+import json
 import subprocess
+
+import pytest
 import time
 from pathlib import Path
 
@@ -689,3 +692,172 @@ def test_action_validation_errors(client, make_git_repo):
     )
     assert reject.status_code == 200
     assert reject.json()["data"]["status"] == "REJECTED"
+
+
+def test_retry_step_on_terminal_merged_run_returns_409(client, make_git_repo):
+    repo = make_git_repo("terminal-retry-repo")
+    register_repo(client, repo_id="terminal-retry-repo", local_path=repo)
+    setup_mock_profile(client, "mock-cli", env={"MOCK_ALWAYS_PASS": "1"})
+    run = create_run(client, "terminal-retry-repo", all_stages(), auto_merge=True)
+    detail = wait_for_run(client, run["id"], "MERGED")
+    step = find_step(detail, "decompose", status="SUCCEEDED")
+    retry = client.post(
+        "/api/v1/runs/%s/steps/%s/retry" % (run["id"], step["id"]), json={}
+    )
+    assert retry.status_code == 409
+    assert retry.json()["code"] == "CONFLICT"
+    after = client.get("/api/v1/runs/%s" % run["id"]).json()["data"]
+    assert after["status"] == "MERGED"
+
+
+@pytest.mark.parametrize(
+    "env_flag", ["MOCK_REVIEW_MODIFY_FILE", "MOCK_REVIEW_COMMIT"]
+)
+def test_review_stage_tampering_fails(client, make_git_repo, env_flag):
+    repo_id = "tamper-" + env_flag.lower().replace("_", "-")
+    repo = make_git_repo(repo_id)
+    register_repo(client, repo_id=repo_id, local_path=repo)
+    setup_mock_profile(
+        client,
+        "mock-cli",
+        env={"MOCK_ALWAYS_PASS": "1", env_flag: "1"},
+    )
+    run = create_run(client, repo_id, all_stages(), auto_merge=False)
+    detail = wait_for_run(client, run["id"], "FAILED")
+    assert "审查阶段修改了仓库代码或提交记录" in detail["error_message"]
+    review_step = find_step(detail, "review", status="FAILED")
+    assert "审查阶段修改了仓库代码或提交记录" in review_step["error_message"]
+
+
+def test_merge_locks_verified_commit_and_ignores_unreviewed_commit(
+    client, make_git_repo
+):
+    repo = make_git_repo("locked-sha-repo")
+    register_repo(client, repo_id="locked-sha-repo", local_path=repo)
+    setup_mock_profile(client, "mock-cli", env={"MOCK_ALWAYS_PASS": "1"})
+    run = create_run(client, "locked-sha-repo", all_stages(), auto_merge=False)
+    detail = wait_for_run(client, run["id"], "AUTO_PASSED")
+    verify_content = client.get(
+        "/api/v1/runs/%s/artifacts/verify" % run["id"]
+    ).json()["data"]["content"]
+    verified_sha = verify_content["head_commit"]
+    assert verified_sha
+
+    worktree = Path(detail["worktree_path"])
+    (worktree / "unverified_extra.txt").write_text(
+        "not reviewed\n", encoding="utf-8"
+    )
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-m", "unverified extra commit")
+    assert _git(worktree, "rev-parse", "HEAD") != verified_sha
+
+    merge = client.post(
+        "/api/v1/runs/%s/actions" % run["id"],
+        json={"action": "approve_merge", "merge_strategy": "no_ff"},
+    )
+    assert merge.status_code == 200, merge.text
+    merge_data = merge.json()["data"]["merge"]
+    assert merge_data["merged_source_commit"] == verified_sha
+    assert "impl-iter-1" in (repo / "src" / "feature.py").read_text(encoding="utf-8")
+    assert not (repo / "unverified_extra.txt").exists()
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert verified_sha in parents
+
+
+def test_approve_merge_refuses_without_verified_head_commit(
+    client, make_git_repo, data_dir
+):
+    import sqlite3
+
+    repo = make_git_repo("missing-head-repo")
+    register_repo(client, repo_id="missing-head-repo", local_path=repo)
+    setup_mock_profile(client, "mock-cli", env={"MOCK_ALWAYS_PASS": "1"})
+    run = create_run(client, "missing-head-repo", all_stages(), auto_merge=False)
+    wait_for_run(client, run["id"], "AUTO_PASSED")
+
+    conn = sqlite3.connect(str(data_dir / "app.db"))
+    try:
+        row = conn.execute(
+            "SELECT id, output_json FROM run_steps WHERE run_id = ? AND stage = 'verify_diff' ORDER BY rowid DESC LIMIT 1",
+            (run["id"],),
+        ).fetchone()
+        assert row is not None
+        output = json.loads(row[1])
+        output.pop("head_commit", None)
+        if isinstance(output.get("diff"), dict):
+            output["diff"].pop("head_commit", None)
+        conn.execute(
+            "UPDATE run_steps SET output_json = ? WHERE id = ?",
+            (json.dumps(output), row[0]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    merge = client.post(
+        "/api/v1/runs/%s/actions" % run["id"],
+        json={"action": "approve_merge", "merge_strategy": "no_ff"},
+    )
+    assert merge.status_code == 409
+    assert merge.json()["code"] == "CONFLICT"
+    assert 'VALUE = "base"' in (repo / "src" / "feature.py").read_text(encoding="utf-8")
+
+
+def test_verify_skipped_blocks_auto_merge_and_requires_human(
+    client, make_git_repo
+):
+    repo = make_git_repo("verify-skipped-repo")
+    register_repo(
+        client,
+        repo_id="verify-skipped-repo",
+        local_path=repo,
+        verify_commands=[],
+    )
+    setup_mock_profile(client, "mock-cli", env={"MOCK_ALWAYS_PASS": "1"})
+    run = create_run(client, "verify-skipped-repo", all_stages(), auto_merge=True)
+    detail = wait_for_run(client, run["id"], "WAITING_HUMAN")
+    gate = detail["latest_gate"]
+    assert gate["passed"] is False
+    assert gate["decision"] == "WAITING_HUMAN"
+    hit = next(h for h in gate["hits"] if h["key"] == "verify_skipped")
+    assert "未配置验证命令" in hit["message"]
+    verify_content = client.get(
+        "/api/v1/runs/%s/artifacts/verify" % run["id"]
+    ).json()["data"]["content"]
+    assert verify_content["skipped"] is True
+    assert 'VALUE = "base"' in (repo / "src" / "feature.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("stage", ["verify_diff", "review"])
+def test_approve_merge_refuses_when_latest_step_not_succeeded(
+    client, make_git_repo, data_dir, stage
+):
+    import sqlite3
+
+    repo_id = "failed-step-" + stage.replace("_", "-")
+    repo = make_git_repo(repo_id)
+    register_repo(client, repo_id=repo_id, local_path=repo)
+    setup_mock_profile(client, "mock-cli", env={"MOCK_ALWAYS_PASS": "1"})
+    run = create_run(client, repo_id, all_stages(), auto_merge=False)
+    wait_for_run(client, run["id"], "AUTO_PASSED")
+
+    conn = sqlite3.connect(str(data_dir / "app.db"))
+    try:
+        cursor = conn.execute(
+            "UPDATE run_steps SET status = 'FAILED' WHERE id = ("
+            "SELECT id FROM run_steps WHERE run_id = ? AND stage = ? "
+            "ORDER BY rowid DESC LIMIT 1)",
+            (run["id"], stage),
+        )
+        assert cursor.rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+    merge = client.post(
+        "/api/v1/runs/%s/actions" % run["id"],
+        json={"action": "approve_merge", "merge_strategy": "no_ff"},
+    )
+    assert merge.status_code == 409
+    assert merge.json()["code"] == "CONFLICT"
+    assert 'VALUE = "base"' in (repo / "src" / "feature.py").read_text(encoding="utf-8")

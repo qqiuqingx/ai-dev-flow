@@ -687,8 +687,12 @@ class Orchestrator:
             f"ai/{sanitize_branch_key(run.get('source_key'), 'manual')}-{short_run_id(run_id)}"
         )
         try:
-            git_manager.ensure_worktree(
-                repo["local_path"], worktree_path, run["base_branch"], branch_name
+            await asyncio.to_thread(
+                git_manager.ensure_worktree,
+                repo["local_path"],
+                worktree_path,
+                run["base_branch"],
+                branch_name,
             )
         except git_manager.BranchNotFoundError as exc:
             raise StepFailed(str(exc))
@@ -955,8 +959,13 @@ class Orchestrator:
         summary_model = summary_model or ImplementSummary(summary=f"Implemented by {profile_id}")
         commit_message = f"feat({run.get('source_key') or 'manual'}): {run.get('title') or run_id}"
         try:
-            commit_info = git_manager.ensure_commit(
-                workspace, commit_message, run["base_branch"], run_id, iteration
+            commit_info = await asyncio.to_thread(
+                git_manager.ensure_commit,
+                workspace,
+                commit_message,
+                run["base_branch"],
+                run_id,
+                iteration,
             )
         except git_manager.GitError as exc:
             raise StepFailed(f"代码提交失败: {exc}", metrics={"exit_code": result.exit_code})
@@ -1001,7 +1010,8 @@ class Orchestrator:
         if verify_result.get("cancelled") or cancel_event.is_set():
             raise StepCancelled()
         try:
-            diff = git_manager.collect_diff(
+            diff = await asyncio.to_thread(
+                git_manager.collect_diff,
                 workspace,
                 run["base_branch"],
                 run.get("feature_branch"),
@@ -1012,13 +1022,40 @@ class Orchestrator:
                 f"采集 Diff 失败: {exc}",
                 metrics={"exit_code": verify_result.get("exit_code", 0)},
             )
-        output = {"verify": verify_result, "diff": diff}
+        try:
+            dirty_files = await asyncio.to_thread(git_manager.is_worktree_dirty, workspace)
+        except git_manager.GitError:
+            dirty_files = []
+        head_commit = diff.get("head_commit")
+        if not head_commit:
+            try:
+                head_commit = await asyncio.to_thread(
+                    git_manager.get_head_commit, workspace
+                )
+            except git_manager.GitError as exc:
+                raise StepFailed(
+                    f"获取 HEAD 提交失败: {exc}",
+                    metrics={"exit_code": verify_result.get("exit_code", 0)},
+                )
+            diff["head_commit"] = head_commit
+        output = {
+            "verify": verify_result,
+            "diff": diff,
+            "head_commit": head_commit,
+            "dirty_files": dirty_files,
+        }
         summary = diff.get("summary") or {}
         writer.write(
             "system",
-            f"验证退出码={verify_result.get('exit_code')}，变更文件={summary.get('files_changed')}，变更行={summary.get('changed_lines')}",
+            f"验证退出码={verify_result.get('exit_code')}，变更文件={summary.get('files_changed')}，变更行={summary.get('changed_lines')}，锁定提交={head_commit}",
             "info" if verify_result.get("exit_code") == 0 else "error",
         )
+        if dirty_files:
+            writer.write(
+                "system",
+                f"验证阶段结束后工作区存在未提交改动（已记录，可能影响后续审查）: {', '.join(dirty_files[:10])}",
+                "warning",
+            )
         metrics = {
             "exit_code": verify_result.get("exit_code", 0),
             "files_changed": summary.get("files_changed", 0),
@@ -1049,12 +1086,25 @@ class Orchestrator:
         decompose = json_loads((decompose_step or {}).get("output_json"), {}) or {}
         verify_step = self.db.find_latest_step(run_id, "verify_diff", iteration)
         verify_output = json_loads((verify_step or {}).get("output_json"), {}) or {}
+        verify_diff = verify_output.get("diff") if isinstance(verify_output.get("diff"), dict) else {}
+        verified_head = verify_output.get("head_commit") or verify_diff.get("head_commit")
+        if not verified_head:
+            raise StepFailed("缺少 verify_diff 记录的 head_commit，无法确认审查基线提交")
+        head_before = await asyncio.to_thread(git_manager.get_head_commit, workspace)
+        if head_before != verified_head:
+            raise StepFailed(
+                f"审查开始前 HEAD({head_before}) 与 verify_diff 锁定提交({verified_head}) 不一致，"
+                "验证完成后代码可能已被修改或追加提交"
+            )
+        dirty_before = set(
+            await asyncio.to_thread(git_manager.is_worktree_dirty, workspace)
+        )
         prompt = build_review_prompt(
             run,
             requirement,
             decompose,
             verify_output.get("verify"),
-            verify_output.get("diff"),
+            verify_diff,
             iteration,
             extra_instruction,
             guidelines=guidelines,
@@ -1074,12 +1124,28 @@ class Orchestrator:
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
         )
+        head_after = await asyncio.to_thread(git_manager.get_head_commit, workspace)
+        dirty_after = set(
+            await asyncio.to_thread(git_manager.is_worktree_dirty, workspace)
+        )
+        if head_after != head_before:
+            raise StepFailed(
+                "审查阶段修改了仓库代码或提交记录："
+                f"HEAD 从 {head_before} 变为 {head_after}"
+            )
+        new_dirty = sorted(dirty_after - dirty_before)
+        if new_dirty:
+            raise StepFailed(
+                "审查阶段修改了仓库代码或提交记录：检测到未提交改动 "
+                + ", ".join(new_dirty[:10])
+            )
         output = data.model_dump()
+        output["reviewed_commit"] = head_before
         self.db.update_run(run_id, risk_score=output.get("risk_score"))
         metrics = {"exit_code": result.exit_code, "tokens": result.tokens}
         writer.write(
             "system",
-            f"审查完成: risk_score={output.get('risk_score')}，疑问数={len(output.get('questions', []))}",
+            f"审查完成: risk_score={output.get('risk_score')}，疑问数={len(output.get('questions', []))}，审查提交={head_before}",
             "info",
         )
         return output, metrics
@@ -1109,6 +1175,7 @@ class Orchestrator:
             diff,
             settings.get("gate") or {},
             run.get("risk_threshold"),
+            auto_merge=bool(run.get("auto_merge")),
         )
         writer.write("system", f"门禁判定: {decision['summary']}", "info" if decision["passed"] else "warning")
         for hit in decision.get("hits") or []:
@@ -1125,13 +1192,17 @@ class Orchestrator:
         if decision["passed"]:
             if run.get("auto_merge"):
                 try:
+                    target_commit = self._resolve_verified_commit(run_id, iteration)
                     merge_result = await asyncio.to_thread(
                         git_manager.merge_to_base,
                         repo["local_path"],
                         run["base_branch"],
-                        run.get("feature_branch") or "",
-                        "no_ff",
-                        f"feat({run.get('source_key') or 'manual'}): {run.get('title') or run_id}",
+                        strategy="no_ff",
+                        commit_message=(
+                            f"feat({run.get('source_key') or 'manual'}): "
+                            f"{run.get('title') or run_id}"
+                        ),
+                        target_ref=target_commit,
                     )
                     decision["merge"] = merge_result
                     status = "MERGED"
@@ -1172,6 +1243,42 @@ class Orchestrator:
         self.db.update_run(run_id, **updates)
         await self._notify(run_id, status, notify_reason, extra)
         return decision, {}
+
+    def _resolve_verified_commit(self, run_id: str, iteration: int) -> str:
+        """读取当前 iteration 最新 verify_diff 锁定的 head_commit，并校验 review 针对同一提交完成。"""
+        verify_step = self.db.find_latest_step(run_id, "verify_diff", iteration)
+        if verify_step is None:
+            raise git_manager.GitError("缺少验证与 Diff 产物，无法锁定待合并提交")
+        if verify_step.get("status") != "SUCCEEDED":
+            raise git_manager.GitError(
+                f"最新 verify_diff 步骤状态为 {verify_step.get('status')}，非 SUCCEEDED，拒绝合并"
+            )
+        if not verify_step.get("output_json"):
+            raise git_manager.GitError("缺少验证与 Diff 产物，无法锁定待合并提交")
+        verify_output = json_loads(verify_step.get("output_json"), {}) or {}
+        diff_payload = verify_output.get("diff") if isinstance(verify_output.get("diff"), dict) else {}
+        head_commit = verify_output.get("head_commit") or diff_payload.get("head_commit")
+        if not isinstance(head_commit, str) or not head_commit.strip():
+            raise git_manager.GitError("缺少已验证的 head_commit，拒绝合并未验证代码")
+        head_commit = head_commit.strip()
+        review_step = self.db.find_latest_step(run_id, "review", iteration)
+        if review_step is None:
+            raise git_manager.GitError("缺少审查报告产物，无法确认审查已完成")
+        if review_step.get("status") != "SUCCEEDED":
+            raise git_manager.GitError(
+                f"最新 review 步骤状态为 {review_step.get('status')}，非 SUCCEEDED，拒绝合并"
+            )
+        if not review_step.get("output_json"):
+            raise git_manager.GitError("缺少审查报告产物，无法确认审查已完成")
+        review_output = json_loads(review_step.get("output_json"), {}) or {}
+        reviewed_commit = review_output.get("reviewed_commit")
+        if not isinstance(reviewed_commit, str) or not reviewed_commit.strip():
+            raise git_manager.GitError("审查产物缺少 reviewed_commit，无法确认审查针对已验证提交完成")
+        if reviewed_commit.strip() != head_commit:
+            raise git_manager.GitError(
+                f"审查提交 {reviewed_commit} 与验证提交 {head_commit} 不一致，拒绝合并"
+            )
+        return head_commit
 
     def _require_workspace(self, run: Dict[str, Any]) -> Path:
         worktree = run.get("worktree_path")
@@ -1782,13 +1889,20 @@ class Orchestrator:
             else f"feat({run.get('source_key') or 'manual'}): {run.get('title') or run_id}"
         )
         try:
+            target_commit = self._resolve_verified_commit(run_id, int(run["iteration"]))
+        except git_manager.GitError as exc:
+            raise conflict(
+                f"无法确认已验证待合并提交，拒绝合并: {exc}",
+                merge_strategy=strategy,
+            )
+        try:
             merge_result = await asyncio.to_thread(
                 git_manager.merge_to_base,
                 repo["local_path"],
                 run["base_branch"],
-                feature_branch,
-                strategy,
-                commit_message,
+                strategy=strategy,
+                commit_message=commit_message,
+                target_ref=target_commit,
             )
         except git_manager.MergeConflictError as exc:
             self.db.update_run(run_id, status="WAITING_HUMAN")
@@ -1907,6 +2021,11 @@ class Orchestrator:
         run = self.db.get_run(run_id)
         if run is None:
             raise not_found("Run 不存在")
+        if run["status"] in TERMINAL_RUN_STATUSES:
+            raise conflict(
+                f"Run 已处于终态 {run['status']}，不允许重试步骤",
+                current_status=run["status"],
+            )
         step = self.db.get_step(step_id)
         if step is None or step["run_id"] != run_id:
             raise not_found("Step 不存在")

@@ -392,7 +392,8 @@ def test_legacy_sqlite_migration_and_recover_keeps_waiting_next_step(data_dir):
         conn.close()
 
     # recover_interrupted 不修改 WAITING_NEXT_STEP / WAITING_DECOMPOSE_CONFIRM
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        client.headers.update({"X-API-Token": app.state.api_token})
         detail = client.get("/api/v1/runs/run_legacy_001").json()["data"]
         assert detail["status"] == "WAITING_NEXT_STEP"
         assert detail["execution_mode"] == "auto"

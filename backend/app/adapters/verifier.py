@@ -36,6 +36,7 @@ class Verifier:
             return {
                 "exit_code": 0,
                 "commands": [],
+                "skipped": True,
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "timed_out": False,
                 "cancelled": False,
@@ -146,6 +147,7 @@ class Verifier:
         return {
             "exit_code": overall_exit,
             "commands": results,
+            "skipped": False,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "timed_out": timed_out_any,
             "cancelled": cancelled,

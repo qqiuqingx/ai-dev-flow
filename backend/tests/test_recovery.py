@@ -47,7 +47,8 @@ def test_startup_recovery_marks_stale_running_failed_and_keeps_waiting(data_dir)
         conn.close()
 
     app2 = create_app(data_dir)
-    with TestClient(app2) as client:
+    with TestClient(app2, base_url="http://127.0.0.1") as client:
+        client.headers.update({"X-API-Token": app2.state.api_token})
         running = client.get("/api/v1/runs/run_20261229_001").json()["data"]
         assert running["status"] == "FAILED"
         assert "restart" in running["error_message"].lower()

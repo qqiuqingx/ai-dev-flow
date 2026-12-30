@@ -5,10 +5,16 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SENSITIVE_PATCH_LIMIT = 200000
+
+# 仓库级合并锁：同一仓库（规范化绝对路径）的并发自动/人工合并严格串行
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_MERGE_LOCKS: Dict[str, threading.Lock] = {}
 
 
 class GitError(Exception):
@@ -33,6 +39,16 @@ class MergeConflictError(GitError):
     def __init__(self, conflict_files: List[str], message: str = "merge conflict") -> None:
         super().__init__(message)
         self.conflict_files = conflict_files
+
+
+def get_repo_merge_lock(repo_path: str) -> threading.Lock:
+    key = str(Path(repo_path).expanduser().resolve())
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_MERGE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_MERGE_LOCKS[key] = lock
+        return lock
 
 
 def _run(
@@ -123,6 +139,12 @@ def branch_exists(repo_path: str, branch: str) -> bool:
     return proc.returncode == 0
 
 
+def get_head_commit(workdir: Path) -> str:
+    """返回工作区当前 HEAD 的完整 commit SHA。"""
+    proc = _git(Path(workdir), "rev-parse", "HEAD")
+    return proc.stdout.strip()
+
+
 def create_worktree(
     repo_path: str,
     worktree_path: Path,
@@ -190,7 +212,14 @@ def _ensure_ai_dev_flow_excluded(worktree_path: Path) -> None:
 
 
 def is_worktree_dirty(workdir: Path) -> List[str]:
-    proc = _git(workdir, "status", "--porcelain", check=True)
+    proc = _git(
+        Path(workdir),
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain",
+        check=True,
+    )
     dirty: List[str] = []
     for line in proc.stdout.splitlines():
         if not line.strip():
@@ -198,6 +227,12 @@ def is_worktree_dirty(workdir: Path) -> List[str]:
         path = line[3:].strip()
         if path.startswith(".ai-dev-flow/"):
             continue
+        # 重命名状态输出形如 "old -> new"，只要任一路径不在 .ai-dev-flow/ 就视为脏
+        if " -> " in path:
+            parts = [part.strip() for part in path.split(" -> ", 1)]
+            if all(part.startswith(".ai-dev-flow/") for part in parts):
+                continue
+            path = parts[-1]
         dirty.append(path)
     return dirty
 
@@ -235,20 +270,26 @@ def ensure_commit(
     return {"committed": committed, "commit_hash": commit_hash, "commits": commits}
 
 
-def _merge_base(workdir: Path, base_branch: str) -> str:
-    proc = _git(workdir, "merge-base", base_branch, "HEAD", check=False)
+def _merge_base(
+    workdir: Path, base_branch: str, head: Optional[str] = None
+) -> str:
+    target = head or "HEAD"
+    proc = _git(workdir, "merge-base", base_branch, target, check=False)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise GitError(f"无法计算 merge-base（基准分支 {base_branch}）: {proc.stderr.strip()}")
     return proc.stdout.strip()
 
 
-def collect_commits(workdir: Path, base_branch: str) -> List[Dict[str, Any]]:
-    merge_base = _merge_base(workdir, base_branch)
+def collect_commits(
+    workdir: Path, base_branch: str, head: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    merge_base = _merge_base(workdir, base_branch, head)
+    target = head or "HEAD"
     proc = _git(
         workdir,
         "log",
         "--format=%H%x1f%s%x1f%an%x1f%aI",
-        f"{merge_base}..HEAD",
+        f"{merge_base}..{target}",
         check=False,
     )
     commits: List[Dict[str, Any]] = []
@@ -272,34 +313,135 @@ def collect_commits(workdir: Path, base_branch: str) -> List[Dict[str, Any]]:
     return commits
 
 
-def _status_map(workdir: Path, merge_base: str) -> Dict[str, str]:
-    statuses: Dict[str, str] = {}
+def _parse_name_status_z(output: str) -> Dict[str, Dict[str, Optional[str]]]:
+    """解析 `git diff -z --name-status` 输出（NUL 分隔，原始未转义路径）。"""
+    mapping = {
+        "A": "added",
+        "M": "modified",
+        "D": "deleted",
+        "R": "renamed",
+        "C": "copied",
+        "T": "modified",
+    }
+    result: Dict[str, Dict[str, Optional[str]]] = {}
+    tokens = output.split("\x00")
+    index = 0
+    while index < len(tokens):
+        code = tokens[index]
+        index += 1
+        if not code:
+            continue
+        letter = code.strip()[:1].upper()
+        if letter in ("R", "C"):
+            if index + 1 >= len(tokens):
+                break
+            old_path = tokens[index]
+            new_path = tokens[index + 1]
+            index += 2
+            if new_path:
+                result[new_path] = {
+                    "status": mapping.get(letter, "modified"),
+                    "old_path": old_path or None,
+                }
+        else:
+            if index >= len(tokens):
+                break
+            path = tokens[index]
+            index += 1
+            if path:
+                result[path] = {
+                    "status": mapping.get(letter, "modified"),
+                    "old_path": None,
+                }
+    return result
+
+
+def _parse_numstat_z(output: str) -> Dict[str, Dict[str, Any]]:
+    """解析 `git diff -z --numstat` 输出。
+
+    普通文件：`ins\tdel\tpath\0`；
+    重命名/拷贝：`ins\tdel\t\0old_path\0new_path\0`（以新路径为 key）。
+    """
+    result: Dict[str, Dict[str, Any]] = {}
+    tokens = output.split("\x00")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        parts = token.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        ins_raw, del_raw, remainder = parts
+        insertions = int(ins_raw) if ins_raw.isdigit() else 0
+        deletions = int(del_raw) if del_raw.isdigit() else 0
+        old_path: Optional[str] = None
+        if remainder:
+            path = remainder
+        else:
+            if index + 1 >= len(tokens):
+                break
+            old_path = tokens[index] or None
+            path = tokens[index + 1]
+            index += 2
+        if not path:
+            continue
+        result[path] = {
+            "insertions": insertions,
+            "deletions": deletions,
+            "old_path": old_path,
+        }
+    return result
+
+
+def _status_map(
+    workdir: Path, merge_base: str, head: Optional[str] = None
+) -> Dict[str, Dict[str, Optional[str]]]:
+    target = head or "HEAD"
     proc = _git(
         workdir,
+        "-c",
+        "core.quotepath=false",
         "diff",
+        "-z",
         "--name-status",
-        f"{merge_base}..HEAD",
+        f"{merge_base}..{target}",
         check=False,
     )
     if proc.returncode != 0:
-        return statuses
-    for line in proc.stdout.splitlines():
-        if not line.strip():
+        return {}
+    return _parse_name_status_z(proc.stdout)
+
+
+def _numstat_map(
+    workdir: Path, merge_base: str, head: Optional[str] = None
+) -> Dict[str, Dict[str, Any]]:
+    target = head or "HEAD"
+    proc = _git(
+        workdir,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "-z",
+        "--numstat",
+        f"{merge_base}..{target}",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    return _parse_numstat_z(proc.stdout)
+
+
+def _match_sensitive_paths(candidates: List[str], compiled: List[re.Pattern]) -> List[str]:
+    hits: List[str] = []
+    for candidate in candidates:
+        if not candidate:
             continue
-        parts = line.split("\t")
-        code = parts[0].strip()
-        name = parts[-1].strip()
-        letter = code[0] if code else "M"
-        mapping = {
-            "A": "added",
-            "M": "modified",
-            "D": "deleted",
-            "R": "renamed",
-            "C": "copied",
-            "T": "modified",
-        }
-        statuses[name] = mapping.get(letter, "modified")
-    return statuses
+        if any(regex.search(candidate) for regex in compiled):
+            if candidate not in hits:
+                hits.append(candidate)
+    return hits
 
 
 def collect_diff(
@@ -308,30 +450,36 @@ def collect_diff(
     feature_branch: Optional[str],
     sensitive_paths: Optional[List[str]],
 ) -> Dict[str, Any]:
-    merge_base = _merge_base(workdir, base_branch)
-    statuses = _status_map(workdir, merge_base)
+    head_commit = get_head_commit(workdir)
+    merge_base = _merge_base(workdir, base_branch, head_commit)
+    statuses = _status_map(workdir, merge_base, head_commit)
+    numstats = _numstat_map(workdir, merge_base, head_commit)
 
-    numstat_proc = _git(workdir, "diff", "--numstat", f"{merge_base}..HEAD", check=False)
-    file_stats: List[Tuple[str, int, int]] = []
-    seen = set()
-    if numstat_proc.returncode == 0:
-        for line in numstat_proc.stdout.splitlines():
-            if not line.strip():
-                continue
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            ins_raw, del_raw = parts[0], parts[1]
-            path = "\t".join(parts[2:])
-            if path.startswith('"') and path.endswith('"'):
-                path = path[1:-1]
-            insertions = int(ins_raw) if ins_raw.isdigit() else 0
-            deletions = int(del_raw) if del_raw.isdigit() else 0
-            file_stats.append((path, insertions, deletions))
-            seen.add(path)
-    for path in statuses:
-        if path not in seen:
-            file_stats.append((path, 0, 0))
+    # 以新路径为 key 合并 name-status 与 numstat，避免同一改动被重复计数
+    records: Dict[str, Dict[str, Any]] = {}
+    for path, info in statuses.items():
+        records[path] = {
+            "path": path,
+            "status": info.get("status") or "modified",
+            "old_path": info.get("old_path"),
+            "insertions": 0,
+            "deletions": 0,
+        }
+    for path, stat in numstats.items():
+        record = records.get(path)
+        if record is None:
+            record = {
+                "path": path,
+                "status": "modified",
+                "old_path": stat.get("old_path"),
+                "insertions": 0,
+                "deletions": 0,
+            }
+            records[path] = record
+        elif record.get("old_path") is None and stat.get("old_path"):
+            record["old_path"] = stat.get("old_path")
+        record["insertions"] = int(stat.get("insertions", 0))
+        record["deletions"] = int(stat.get("deletions", 0))
 
     compiled: List[re.Pattern] = []
     for pattern in sensitive_paths or []:
@@ -341,31 +489,57 @@ def collect_diff(
             continue
 
     files: List[Dict[str, Any]] = []
-    for path, insertions, deletions in file_stats:
-        is_sensitive = any(regex.search(path) for regex in compiled)
-        patch_proc = _git(workdir, "diff", f"{merge_base}..HEAD", "--", path, check=False)
+    sensitive_hits: List[str] = []
+    for record in records.values():
+        path = record["path"]
+        old_path = record.get("old_path")
+        candidates = [path]
+        if old_path and old_path != path:
+            candidates.append(old_path)
+        matched = _match_sensitive_paths(candidates, compiled)
+        is_sensitive = len(matched) > 0
+        for hit in matched:
+            if hit not in sensitive_hits:
+                sensitive_hits.append(hit)
+
+        pathspecs = [path]
+        if old_path and old_path != path:
+            pathspecs = [old_path, path]
+        patch_proc = _git(
+            workdir,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "-M",
+            f"{merge_base}..{head_commit}",
+            "--",
+            *pathspecs,
+            check=False,
+        )
         patch = patch_proc.stdout if patch_proc.returncode == 0 else ""
         if len(patch) > SENSITIVE_PATCH_LIMIT:
             patch = patch[:SENSITIVE_PATCH_LIMIT] + "\n... (patch truncated)"
-        files.append(
-            {
-                "path": path,
-                "status": statuses.get(path, "modified"),
-                "insertions": insertions,
-                "deletions": deletions,
-                "is_sensitive": is_sensitive,
-                "patch": patch,
-            }
-        )
+        file_entry: Dict[str, Any] = {
+            "path": path,
+            "status": record["status"],
+            "insertions": record["insertions"],
+            "deletions": record["deletions"],
+            "is_sensitive": is_sensitive,
+            "sensitive_matches": matched,
+            "patch": patch,
+        }
+        if old_path:
+            file_entry["old_path"] = old_path
+        files.append(file_entry)
 
-    insertions_total = sum(item[1] for item in file_stats)
-    deletions_total = sum(item[2] for item in file_stats)
-    sensitive_hits = [item["path"] for item in files if item["is_sensitive"]]
+    insertions_total = sum(int(record["insertions"]) for record in records.values())
+    deletions_total = sum(int(record["deletions"]) for record in records.values())
     return {
         "base_branch": base_branch,
         "feature_branch": feature_branch,
         "merge_base": merge_base,
-        "commits": collect_commits(workdir, base_branch),
+        "head_commit": head_commit,
+        "commits": collect_commits(workdir, base_branch, head_commit),
         "summary": {
             "files_changed": len(files),
             "insertions": insertions_total,
@@ -397,12 +571,7 @@ def _collect_conflict_files(repo: Path, stderr_text: str = "") -> List[str]:
     return conflicts
 
 
-def _abort_merge(repo: Path, pre_head: str) -> None:
-    _git(repo, "merge", "--abort", check=False)
-    head = _git(repo, "rev-parse", "HEAD", check=False).stdout.strip()
-    if head != pre_head:
-        _git(repo, "reset", "--hard", pre_head, check=False)
-    # 清理可能遗留的 MERGE_MSG / MERGE_HEAD
+def _cleanup_merge_state(repo: Path) -> None:
     for name in ("MERGE_HEAD", "MERGE_MSG", "SQUASH_MSG"):
         git_path = _git(repo, "rev-parse", "--git-path", name, check=False)
         path_str = git_path.stdout.strip()
@@ -417,54 +586,70 @@ def _abort_merge(repo: Path, pre_head: str) -> None:
                 pass
 
 
-def merge_to_base(
-    repo_path: str,
-    base_branch: str,
-    feature_branch: str,
+def _abort_merge(repo: Path, pre_head: str, strategy: str = "no_ff") -> None:
+    if strategy == "no_ff":
+        _git(repo, "merge", "--abort", check=False)
+    else:
+        # squash 合并不存在 MERGE_HEAD，使用 reset --merge 恢复本次合并状态
+        reset_proc = _git(repo, "reset", "--merge", check=False)
+        if reset_proc.returncode != 0:
+            _git(repo, "reset", check=False)
+            _git(repo, "checkout", "--", ".", check=False)
+    head = _git(repo, "rev-parse", "HEAD", check=False).stdout.strip()
+    # 仅当 HEAD 确实已推进（例如异常产生了提交）才回退，避免无条件破坏性 reset
+    if head and head != pre_head:
+        _git(repo, "reset", "--hard", pre_head, check=False)
+    _cleanup_merge_state(repo)
+
+
+def _resolve_commit(repo: Path, ref: str) -> str:
+    if not ref or not isinstance(ref, str) or ref.startswith("-"):
+        raise GitError("缺少有效的合并目标引用")
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    commit = proc.stdout.strip()
+    if proc.returncode != 0 or not commit:
+        raise GitError(f"合并目标引用不存在或不是有效提交: {ref}")
+    return commit
+
+
+def _perform_merge(
+    repo: Path,
+    target_sha: str,
     strategy: str,
     commit_message: str,
+    pre_head: str,
 ) -> Dict[str, Any]:
-    repo = Path(repo_path)
-    validate_git_repo(repo_path)
-    if strategy not in ("no_ff", "squash"):
-        raise GitError(f"不支持的合并策略: {strategy}")
-    dirty = is_worktree_dirty(repo)
-    if dirty:
-        raise DirtyWorktreeError("目标仓库工作区存在未提交改动，无法合并", dirty)
-    current_proc = _git(repo, "symbolic-ref", "--short", "HEAD", check=False)
-    current_branch = current_proc.stdout.strip() if current_proc.returncode == 0 else ""
-    if current_branch != base_branch:
-        _git(repo, "checkout", base_branch)
-    pre_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     identity = _identity_args(repo)
-
     if strategy == "no_ff":
-        proc = _git(repo, "merge", "--no-ff", "--no-edit", feature_branch, check=False)
+        merge_message = (commit_message or "").strip()
+        if merge_message:
+            merge_args = ["merge", "--no-ff", "-m", commit_message, target_sha]
+        else:
+            merge_args = ["merge", "--no-ff", "--no-edit", target_sha]
+        proc = _git_with_identity(repo, merge_args, identity, check=False)
         if proc.returncode != 0:
             conflicts = _collect_conflict_files(repo, proc.stderr + "\n" + proc.stdout)
-            _abort_merge(repo, pre_head)
+            _abort_merge(repo, pre_head, "no_ff")
             if conflicts:
                 raise MergeConflictError(conflicts, "本地合并发生冲突")
             raise GitError(f"本地合并失败: {proc.stderr.strip() or proc.stdout.strip()}")
         merge_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
         return {
             "strategy": "no_ff",
-            "base_branch": base_branch,
             "commit_hash": merge_commit,
             "base_head_before": pre_head,
         }
 
-    proc = _git(repo, "merge", "--squash", feature_branch, check=False)
+    proc = _git(repo, "merge", "--squash", target_sha, check=False)
     if proc.returncode != 0:
         conflicts = _collect_conflict_files(repo, proc.stderr + "\n" + proc.stdout)
-        _git(repo, "reset", "--hard", pre_head, check=False)
-        _abort_merge(repo, pre_head)
+        _abort_merge(repo, pre_head, "squash")
         if conflicts:
             raise MergeConflictError(conflicts, "本地合并发生冲突（squash）")
         raise GitError(f"本地 squash 合并失败: {proc.stderr.strip() or proc.stdout.strip()}")
     staged = _git(repo, "diff", "--cached", "--quiet", check=False)
     if staged.returncode == 0:
-        _abort_merge(repo, pre_head)
+        _abort_merge(repo, pre_head, "squash")
         raise GitError("没有可合并的变更")
     commit_proc = _git_with_identity(
         repo,
@@ -473,16 +658,107 @@ def merge_to_base(
         check=False,
     )
     if commit_proc.returncode != 0:
-        _git(repo, "reset", "--hard", pre_head, check=False)
-        _abort_merge(repo, pre_head)
+        _abort_merge(repo, pre_head, "squash")
         raise GitError(f"squash 提交失败: {commit_proc.stderr.strip() or commit_proc.stdout.strip()}")
     merge_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
     return {
         "strategy": "squash",
-        "base_branch": base_branch,
         "commit_hash": merge_commit,
         "base_head_before": pre_head,
     }
+
+
+def _create_temp_base_worktree(repo: Path, base_branch: str) -> Path:
+    tmp_path = Path(tempfile.mkdtemp(prefix="ai-dev-flow-merge-"))
+    try:
+        tmp_path.rmdir()
+    except OSError:
+        shutil.rmtree(tmp_path, ignore_errors=True)
+        raise GitError(f"无法创建临时合并 worktree 目录: {tmp_path}")
+    proc = _git(repo, "worktree", "add", str(tmp_path), base_branch, check=False)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or proc.stdout).strip()
+        lowered = stderr.lower()
+        if "already checked out" in lowered or "already checked out at" in lowered:
+            raise GitError(
+                f"基准分支 {base_branch} 已被其他 worktree 检出，无法创建临时合并 worktree: {stderr}"
+            )
+        shutil.rmtree(tmp_path, ignore_errors=True)
+        raise GitError(f"创建临时合并 worktree 失败: {stderr}")
+    return tmp_path
+
+
+def _remove_temp_worktree(repo: Path, path: Path) -> None:
+    _git(repo, "worktree", "remove", "--force", str(path), check=False)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    _git(repo, "worktree", "prune", check=False)
+
+
+def merge_to_base(
+    repo_path: str,
+    base_branch: str,
+    feature_branch: Optional[str] = None,
+    strategy: str = "no_ff",
+    commit_message: str = "",
+    target_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将确切的 target_ref（推荐为已验证的 commit SHA）合并进 base_branch。
+
+    - 同一仓库合并全程持有仓库级 threading.Lock，严格串行；
+    - 若主工作区当前不在 base_branch，则通过临时 worktree 检出 base_branch 并在其中合并，
+      绝不切换主工作区分支、不触碰主工作区未提交改动；
+    - 若主工作区就在 base_branch，则要求工作区干净，失败时仅清理本次合并状态。
+    """
+    repo = Path(repo_path)
+    validate_git_repo(repo_path)
+    if strategy not in ("no_ff", "squash"):
+        raise GitError(f"不支持的合并策略: {strategy}")
+    if not base_branch or base_branch.startswith("-"):
+        raise GitError(f"非法基准分支: {base_branch}")
+
+    with get_repo_merge_lock(repo_path):
+        if not branch_exists(repo_path, base_branch):
+            raise BranchNotFoundError(f"分支不存在: {base_branch}")
+        ref = target_ref if target_ref is not None else feature_branch
+        target_sha = _resolve_commit(repo, ref or "")
+
+        current_proc = _git(repo, "symbolic-ref", "--short", "HEAD", check=False)
+        current_branch = current_proc.stdout.strip() if current_proc.returncode == 0 else ""
+
+        if current_branch == base_branch:
+            dirty = is_worktree_dirty(repo)
+            if dirty:
+                raise DirtyWorktreeError("目标仓库工作区存在未提交改动，无法合并", dirty)
+            pre_head = get_head_commit(repo)
+            result = _perform_merge(
+                repo, target_sha, strategy, commit_message, pre_head
+            )
+            result.update(
+                {
+                    "base_branch": base_branch,
+                    "merged_source_commit": target_sha,
+                    "merged_via": "main_worktree",
+                }
+            )
+            return result
+
+        temp_worktree = _create_temp_base_worktree(repo, base_branch)
+        try:
+            pre_head = get_head_commit(temp_worktree)
+            result = _perform_merge(
+                temp_worktree, target_sha, strategy, commit_message, pre_head
+            )
+            result.update(
+                {
+                    "base_branch": base_branch,
+                    "merged_source_commit": target_sha,
+                    "merged_via": "temp_worktree",
+                }
+            )
+            return result
+        finally:
+            _remove_temp_worktree(repo, temp_worktree)
 
 
 def cleanup_worktree(repo_path: Optional[str], worktree_path: Optional[str]) -> bool:
