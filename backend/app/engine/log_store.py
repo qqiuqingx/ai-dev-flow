@@ -135,6 +135,36 @@ class LogStore:
     def release_writer(self, run_id: str, step_id: str) -> None:
         self.writers.pop((run_id, step_id), None)
 
+    def append_line(
+        self,
+        run_id: str,
+        step_id: str,
+        text: str,
+        stream: str = "system",
+        level: str = "info",
+    ) -> Dict[str, Any]:
+        """向已存在或已结束的 Step 日志追加一行，保持 seq 连续且不破坏活动 writer。"""
+        key = (run_id, step_id)
+        writer = self.writers.get(key)
+        temporary = False
+        if writer is None or writer.finished:
+            if writer is not None:
+                self.writers.pop(key, None)
+            writer = StepLogWriter(self.log_path(run_id, step_id), run_id, step_id)
+            records = read_log_file(writer.path)
+            if records:
+                try:
+                    writer.last_seq = int(records[-1].get("seq", 0))
+                except (TypeError, ValueError):
+                    writer.last_seq = len(records)
+            self.writers[key] = writer
+            temporary = True
+        try:
+            return writer.write(stream, text, level)
+        finally:
+            if temporary:
+                self.writers.pop(key, None)
+
     def read_lines(
         self,
         run_id: str,
@@ -163,6 +193,33 @@ class LogStore:
             next_seq = lines[-1]["seq"] if lines else from_seq
         else:
             next_seq = max(file_last_seq, from_seq)
+        return {
+            "lines": lines,
+            "has_more": has_more,
+            "next_seq": next_seq,
+        }
+
+    def read_tail(
+        self,
+        run_id: str,
+        step_id: str,
+        limit: int = 200,
+        stream: Optional[str] = None,
+        keyword: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """读取 Step 日志末尾（最近）的若干行，保持 seq 升序与 next_seq 语义。"""
+        records = read_log_file(self.log_path(run_id, step_id))
+        file_last_seq = records[-1]["seq"] if records else 0
+        matched: List[Dict[str, Any]] = []
+        for record in records:
+            if stream and record.get("stream") != stream:
+                continue
+            if keyword and keyword.lower() not in str(record.get("text", "")).lower():
+                continue
+            matched.append(record)
+        has_more = len(matched) > limit
+        lines = matched[-limit:] if limit > 0 else []
+        next_seq = max(file_last_seq, lines[-1]["seq"] if lines else 0)
         return {
             "lines": lines,
             "has_more": has_more,

@@ -48,6 +48,86 @@ export interface StageAgents {
   review?: string;
 }
 
+export interface OrcaCommandRecord {
+  argv: string[];
+  returncode: number;
+  timed_out: boolean;
+  ok: boolean;
+  error: string | null;
+  stdout: string;
+  stderr: string;
+  payload?: unknown;
+}
+
+export interface OrcaSessionInfo {
+  step_id: string | null;
+  stage: string | null;
+  step_status: string | null;
+  dispatch_id: string;
+  task_id: string | null;
+  run_id: string | null;
+  workspace: string | null;
+  environment: string | null;
+  worker_state: string | null;
+  worker_stage: string | null;
+  waiting_on_human: boolean;
+  wait_reason: string | null;
+  wait_question: string | null;
+  wait_message_id?: string | null;
+  terminal_handle: string | null;
+}
+
+export interface OrcaOpenResponse {
+  run_id: string;
+  ok: boolean;
+  mode: "worktree" | "diff" | string;
+  environment: string;
+  worktree_path: string;
+  file?: string | null;
+  degraded: boolean;
+  attempts: OrcaCommandRecord[];
+  result: OrcaCommandRecord;
+  command?: string[];
+}
+
+export interface OrcaSendResponse {
+  run_id: string;
+  step_id: string;
+  human_action_id?: number;
+  ok: boolean;
+  method: "send" | "reply" | string;
+  dispatch_id: string | null;
+  task_id?: string | null;
+  environment: string;
+  subject: string;
+  message_type: string;
+  reply_id?: string | null;
+  reply_fallback?: boolean;
+  degraded?: boolean;
+  attempts: OrcaCommandRecord[];
+  result: OrcaCommandRecord;
+  command?: string[];
+}
+
+export interface OrcaOpenStepResponse {
+  run_id: string;
+  step_id: string;
+  dispatch_id?: string | null;
+  worker_show?: OrcaCommandRecord | null;
+  ok: boolean;
+  degraded: boolean;
+  focused_terminal: boolean;
+  terminal_handle?: string | null;
+  mode: string;
+  environment: string;
+  worktree_path?: string | null;
+  file?: string | null;
+  attempts: OrcaCommandRecord[];
+  result: OrcaCommandRecord;
+  command?: string[];
+  fallback_reason?: string;
+}
+
 export interface RunSummary {
   id: string;
   source_type: "jira" | "manual";
@@ -68,6 +148,8 @@ export interface RunSummary {
   created_at: string;
   updated_at: string;
   finished_at?: string | null;
+  orca_session?: OrcaSessionInfo | null;
+  orca_waiting_on_human?: boolean;
 }
 
 export interface StepMetrics {
@@ -76,6 +158,23 @@ export interface StepMetrics {
   tokens?: number | null;
   files_changed?: number;
   changed_lines?: number;
+  // Phase 2.3 Orca 会话实时元数据（由 OrcaAdapter 与 Orchestrator 持续写入）
+  dispatch_id?: string;
+  task_id?: string;
+  run_id?: string;
+  workspace?: string;
+  orca_dispatch_id?: string;
+  orca_task_id?: string;
+  orca_run_id?: string;
+  orca_workspace?: string;
+  orca_environment?: string;
+  orca_worker_state?: string;
+  orca_worker_stage?: string;
+  orca_waiting_on_human?: boolean;
+  orca_wait_reason?: string | null;
+  orca_wait_question?: string | null;
+  orca_wait_message_id?: string | null;
+  orca_terminal_handle?: string | null;
   [key: string]: unknown;
 }
 

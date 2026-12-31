@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from .database import parse_profile_row, parse_repo_row
 from .models import (
@@ -170,8 +170,124 @@ def compute_next_stage(row: Dict[str, Any]) -> Optional[str]:
     return STAGES[index + 1]
 
 
-def serialize_run_summary(row: Dict[str, Any]) -> Dict[str, Any]:
+ORCA_METRIC_ALIASES = (
+    ("orca_dispatch_id", "dispatch_id"),
+    ("orca_task_id", "task_id"),
+    ("orca_run_id", "run_id"),
+    ("orca_workspace", "workspace"),
+    ("orca_environment", "environment"),
+    ("orca_worker_state", "state"),
+    ("orca_worker_stage", "stage"),
+)
+
+
+def _normalize_bool_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y", "waiting")
+    return bool(value)
+
+
+def normalize_step_metrics(metrics: Any) -> Optional[Dict[str, Any]]:
+    """规范化 Step metrics 中的 Orca 会话字段，保持既有字段完全兼容。
+
+    - 旧键（dispatch_id / task_id / run_id / workspace / state / stage）存在时补齐对应
+      ``orca_*`` 键，且不删除旧键；
+    - ``orca_waiting_on_human`` 统一为布尔值；
+    - 空字符串的等待原因 / 问题 / 消息 ID / 终端句柄规范化为 None（仍在 dict 中保留键，
+      便于前端稳定读取）。
+    """
+    if not isinstance(metrics, dict):
+        return None
+    normalized = dict(metrics)
+    for orca_key, legacy_key in ORCA_METRIC_ALIASES:
+        if normalized.get(orca_key) in (None, ""):
+            legacy_value = normalized.get(legacy_key)
+            if legacy_value not in (None, ""):
+                normalized[orca_key] = legacy_value
+        if normalized.get(legacy_key) in (None, "") and normalized.get(orca_key) not in (None, ""):
+            normalized[legacy_key] = normalized[orca_key]
+    if "orca_waiting_on_human" in normalized:
+        normalized["orca_waiting_on_human"] = _normalize_bool_flag(
+            normalized.get("orca_waiting_on_human")
+        )
+    for key in (
+        "orca_wait_reason",
+        "orca_wait_question",
+        "orca_wait_message_id",
+        "orca_terminal_handle",
+    ):
+        if key in normalized:
+            value = normalized.get(key)
+            if value is None:
+                normalized[key] = None
+            elif isinstance(value, str):
+                normalized[key] = value.strip() or None
+            else:
+                normalized[key] = str(value)
+    return normalized
+
+
+def _step_metrics(step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    return normalize_step_metrics(json_loads(step.get("metrics_json"), None))
+
+
+def extract_orca_session(steps: Iterable[Dict[str, Any]], selected_step_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """从步骤列表中提取当前/最新的 Orca 会话摘要（优先选中、其次 RUNNING、最后最新）。"""
+    ordered = list(steps)
+    candidate = None
+    preferred = None
+    for step in ordered:
+        metrics = _step_metrics(step)
+        if not metrics:
+            continue
+        dispatch_id = metrics.get("orca_dispatch_id") or metrics.get("dispatch_id")
+        if not dispatch_id:
+            continue
+        info = {
+            "step_id": step.get("id"),
+            "stage": step.get("stage"),
+            "step_status": step.get("status"),
+            "dispatch_id": str(dispatch_id),
+            "task_id": metrics.get("orca_task_id") or metrics.get("task_id") or None,
+            "run_id": metrics.get("orca_run_id") or metrics.get("run_id") or None,
+            "workspace": metrics.get("orca_workspace") or metrics.get("workspace") or None,
+            "environment": metrics.get("orca_environment") or None,
+            "worker_state": metrics.get("orca_worker_state") or metrics.get("state"),
+            "worker_stage": metrics.get("orca_worker_stage") or metrics.get("stage"),
+            "waiting_on_human": bool(metrics.get("orca_waiting_on_human")),
+            "wait_reason": metrics.get("orca_wait_reason"),
+            "wait_question": metrics.get("orca_wait_question"),
+            "wait_message_id": metrics.get("orca_wait_message_id"),
+            "terminal_handle": metrics.get("orca_terminal_handle"),
+            "worker_terminal_waiting": bool(metrics.get("orca_waiting_on_human")),
+        }
+        candidate = info
+        if selected_step_id and step.get("id") == selected_step_id:
+            preferred = info
+        if step.get("status") == "RUNNING" and preferred is None:
+            preferred = info
+    return preferred or candidate
+
+
+def any_orca_waiting_on_human(steps: Iterable[Dict[str, Any]]) -> bool:
+    for step in steps:
+        metrics = _step_metrics(step)
+        if metrics and bool(metrics.get("orca_waiting_on_human")):
+            return True
+    return False
+
+
+def serialize_run_summary(
+    row: Dict[str, Any], steps: Optional[Iterable[Dict[str, Any]]] = None
+) -> Dict[str, Any]:
     stage_agents = json_loads(row.get("stage_agents_json"), {}) or {}
+    step_list = list(steps) if steps is not None else None
+    orca_session = extract_orca_session(step_list) if step_list is not None else None
+    orca_waiting = any_orca_waiting_on_human(step_list) if step_list is not None else False
     return {
         "id": row["id"],
         "source_type": row["source_type"],
@@ -192,11 +308,13 @@ def serialize_run_summary(row: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
         "finished_at": row.get("finished_at"),
+        "orca_session": orca_session,
+        "orca_waiting_on_human": bool(orca_waiting),
     }
 
 
 def serialize_step(row: Dict[str, Any]) -> Dict[str, Any]:
-    metrics = json_loads(row.get("metrics_json"), None)
+    metrics = normalize_step_metrics(json_loads(row.get("metrics_json"), None))
     return {
         "id": row["id"],
         "stage": row["stage"],
@@ -226,8 +344,9 @@ def serialize_human_action(row: Dict[str, Any]) -> Dict[str, Any]:
 def serialize_run_detail(
     db: Any, row: Dict[str, Any]
 ) -> Dict[str, Any]:
-    data = serialize_run_summary(row)
-    steps = [serialize_step(item) for item in db.list_steps(row["id"])]
+    raw_steps = db.list_steps(row["id"])
+    data = serialize_run_summary(row, steps=raw_steps)
+    steps = [serialize_step(item) for item in raw_steps]
     actions = [serialize_human_action(item) for item in db.list_human_actions(row["id"])]
     latest_decompose = None
     decompose_step = db.find_latest_step(row["id"], "decompose")
@@ -284,7 +403,10 @@ def serialize_run_detail(
 
 def serialize_run_group(db: Any, group_row: Dict[str, Any]) -> Dict[str, Any]:
     runs_rows = db.list_runs_by_group(group_row["id"])
-    runs = [serialize_run_summary(item) for item in runs_rows]
+    runs = [
+        serialize_run_summary(item, steps=db.list_steps(item["id"]))
+        for item in runs_rows
+    ]
     statuses = [item["status"] for item in runs]
     total = len(statuses)
     running = sum(1 for status in statuses if status in ("QUEUED", "RUNNING"))

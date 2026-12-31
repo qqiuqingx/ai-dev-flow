@@ -739,6 +739,7 @@ class CLIAdapter(BaseAgentAdapter):
         log_sink: LogSink,
         timeout_sec: int = 900,
         cancel_event: Optional[asyncio.Event] = None,
+        on_metadata_update: Optional[Any] = None,
     ) -> AgentRunResult:
         if cancel_event is None:
             cancel_event = asyncio.Event()

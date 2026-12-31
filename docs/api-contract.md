@@ -1,6 +1,6 @@
 # ai-dev-flow 接口契约文档
 
-> **版本**：v1  
+> **版本**：v1 + Phase 2.1/2.3 增量（保持完全向后兼容）  
 > **协议**：HTTP/1.1 + JSON（实时日志流使用 Server-Sent Events `text/event-stream`）  
 > **默认前缀**：`/api/v1`
 
@@ -304,12 +304,17 @@ Content-Type: application/json
 | `feature_branch` | string \| null | 本地特性分支 |
 | `status` | string | `QUEUED` \| `RUNNING` \| `WAITING_DECOMPOSE_CONFIRM` \| `WAITING_HUMAN` \| `AUTO_PASSED` \| `MERGED` \| `REJECTED` \| `FAILED` \| `CANCELLED` |
 | `current_stage` | string \| null | 当前所处阶段 |
+| `execution_mode` | string | `step_by_step` \| `pause_after_decompose` \| `auto` |
+| `next_stage` | string \| null | `WAITING_NEXT_STEP` / `WAITING_DECOMPOSE_CONFIRM` 时的下一阶段 |
 | `iteration` | integer | 当前迭代轮次 |
 | `risk_score` | integer \| null | 最新一轮风险分（`0~100`） |
 | `stage_agents` | object | 各阶段 Agent Profile 映射 |
 | `duration_ms` | integer \| null | 总耗时（毫秒） |
 | `created_at` | string | ISO-8601 创建时间 |
 | `updated_at` | string | ISO-8601 更新时间 |
+| `finished_at` | string \| null | 结束时间 |
+| `orca_session` | object \| null | Phase 2.3：当前/最新含 `orca_dispatch_id` 的 Step 的 Orca 会话摘要（见 3.3.1） |
+| `orca_waiting_on_human` | boolean | Phase 2.3：该 Run 是否存在 Orca Worker 等待人工回复的 Step |
 
 ---
 
@@ -331,6 +336,10 @@ Content-Type: application/json
 | `human_actions` | HumanAction[] | 人工决策历史记录 |
 | `latest_gate` | object \| null | 最新一轮门禁判定结果（含命中规则列表） |
 | `error_message` | string \| null | 失败原因摘要 |
+| `decompose_qa` | object \| null | 拆解待确认 Q&A 视图 |
+| `group` | object \| null | 所属跨仓任务组摘要（Phase 2.1） |
+| `orca_session` | object \| null | Phase 2.3：当前 Orca 会话摘要（见 3.3.1） |
+| `orca_waiting_on_human` | boolean | Phase 2.3：是否存在 Orca Worker 等待人工回复 |
 
 其中 `StepSummary` 字段：
 
@@ -342,10 +351,54 @@ Content-Type: application/json
 | `attempt` | integer | 该阶段重试序号 |
 | `agent_profile_id` | string \| null | 执行该节点的 Agent Profile ID |
 | `status` | string | `PENDING` \| `RUNNING` \| `SUCCEEDED` \| `FAILED` \| `CANCELLED` \| `SKIPPED` |
-| `metrics` | object \| null | `duration_ms`、`exit_code`、`tokens` 等统计 |
+| `metrics` | object \| null | `duration_ms`、`exit_code`、`tokens` 等统计；Orca 阶段同时实时包含 `orca_*` 会话字段（见 3.3.1） |
 | `error_message` | string \| null | 节点失败信息 |
 | `started_at` | string \| null | 开始时间 |
 | `finished_at` | string \| null | 结束时间 |
+
+#### 3.3.1 Phase 2.3 Orca 会话字段说明
+
+`StepSummary.metrics` 在 `adapter_type=orca` 的 Stage 执行期间由 `OrcaAdapter.on_metadata_update` 实时写入（`worker-start` 成功后立即落库，`worker-show` 状态变化时更新，Step 结束时保留完整终态；仅变化时写库）。字段向后兼容：旧键与 `orca_*` 键同时存在。
+
+| `metrics` 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `orca_dispatch_id`（兼容 `dispatch_id`） | string | Orca Worker Dispatch ID |
+| `orca_task_id`（兼容 `task_id`） | string | Orca Task ID |
+| `orca_run_id`（兼容 `run_id`） | string | Orca Orchestration Run ID |
+| `orca_workspace`（兼容 `workspace`） | string | Orca 工作区标识 |
+| `orca_environment` | string | Orca 环境（默认 `local`） |
+| `orca_worker_state`（兼容 `state`） | string | Worker 状态（如 `ready` / `running` / `succeeded` / `failed`） |
+| `orca_worker_stage`（兼容 `stage`） | string | Worker 阶段（如 `running` / `settled`） |
+| `orca_waiting_on_human` | boolean | `worker-show` 检测到 `waitingOnHuman` 时为 `true`（未知/未检测统一视为 `false`） |
+| `orca_wait_reason` | string \| null | 等待人工原因（如 `interactive prompt (via hook)`） |
+| `orca_wait_question` | string \| null | 等待中的问题/提示摘要（若 Orca 返回） |
+| `orca_wait_message_id` | string \| null | 等待中问题的 Orca 消息 ID（若 Orca 返回，可用于 `reply`） |
+| `orca_terminal_handle` | string \| null | Worker 终端句柄（供 `orca terminal switch` 聚焦） |
+| `exit_code` / `tokens` / `duration_ms` | 兼容原有 | 退出码 / Token / 耗时 |
+
+`orca_session` 对象（Run 列表与详情聚合返回，保持向后兼容的增量字段）：
+
+```json
+{
+  "step_id": "step_0003",
+  "stage": "implement",
+  "step_status": "RUNNING",
+  "dispatch_id": "disp-123",
+  "task_id": "task-123",
+  "run_id": "run-123",
+  "workspace": "ws-123",
+  "environment": "local",
+  "worker_state": "running",
+  "worker_stage": "running",
+  "waiting_on_human": true,
+  "wait_reason": "interactive prompt (via hook)",
+  "wait_question": "是否允许执行？",
+  "wait_message_id": "msg-1",
+  "terminal_handle": "term_abc"
+}
+```
+
+> 规范化规则：`serialize_step` 会在旧键存在时补齐 `orca_*` 别名；`orca_waiting_on_human` 统一为布尔值；等待原因/问题/消息 ID/终端句柄的空字符串规范化为 `null`。
 
 ---
 
@@ -393,6 +446,63 @@ Content-Type: application/json
 
 ---
 
+### 3.6 Phase 2.3：在 Orca 中打开 Run（Worktree / Diff）
+
+- **接口路径**：`POST /api/v1/runs/{run_id}/open-in-orca`
+- **说明**：调用本机 `orca` CLI 打开该 Run 的 Worktree 目录，或以 Diff 模式打开变更文件。所有子进程使用参数列表（`asyncio.create_subprocess_exec`），禁止 shell 拼接，默认 25s 超时。
+
+#### 请求参数（JSON Body，可选；空 `{}` 合法）
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `mode` | string | 否 | `worktree` | `worktree`（打开 Worktree 目录）\| `diff`（以 Diff 模式打开变更文件） |
+| `file` | string | 否 | — | 可选相对文件路径，必须位于该 Run 的 `worktree_path` 内（拒绝绝对路径、`..` 穿越与符号链接逃逸） |
+| `environment` | string | 否 | `local` | Orca 环境选择器 |
+
+#### 实际执行的 `orca` 命令
+
+- `mode=worktree` 且无 `file`：`orca worktree activate --worktree path:<worktree_path> --environment <env> --json`；若返回 `selector_not_found`，自动执行 `orca repo add --path <worktree_path> --kind git --environment <env> --json` 后重试，仍失败则回退 `orca file open-changed --mode edit --worktree path:<...> --focus --json`（结果 `degraded=true`）。
+- `mode=worktree` 且指定 `file`：`orca file open <file> --worktree path:<worktree_path> --focus --environment <env> --json`。
+- `mode=diff` 且无 `file`：`orca file open-changed --mode diff --worktree path:<worktree_path> --focus --environment <env> --json`。
+- `mode=diff` 且指定 `file`：`orca file diff <file> --worktree path:<worktree_path> --focus --environment <env> --json`。
+
+#### 响应参数（`data`）
+
+```json
+{
+  "run_id": "run_20261230_001",
+  "ok": true,
+  "mode": "diff",
+  "environment": "local",
+  "worktree_path": "/abs/path/data/worktrees/run_20261230_001",
+  "file": "src/feature.py",
+  "degraded": false,
+  "attempts": [
+    {
+      "argv": ["orca", "file", "diff", "src/feature.py", "--worktree", "path:/abs/...", "--focus", "--environment", "local", "--json"],
+      "returncode": 0,
+      "timed_out": false,
+      "ok": true,
+      "error": null,
+      "stdout": "...",
+      "stderr": "",
+      "payload": { "ok": true, "result": {} }
+    }
+  ],
+  "result": { "...": "最后一次成功执行的命令记录" },
+  "command": ["orca", "..."]
+}
+```
+
+#### 错误码
+
+- `400 VALIDATION_ERROR`：`mode` 非法、`file` 越界/绝对路径/符号链接逃逸、`environment` 含控制字符
+- `404 NOT_FOUND`：Run 不存在
+- `412 PRECONDITION_FAILED`：Run 尚未创建 Worktree 或目录不存在
+- `502 UPSTREAM_ERROR`：未找到 `orca` 可执行文件、CLI 超时或执行失败（`details.attempts` 返回每次真实执行的命令、退出码、stdout/stderr 与解析后的 JSON）
+
+---
+
 ## 4. 节点（Step）重试与日志接口
 
 ### 4.1 重试或切换 Agent 重跑指定节点
@@ -429,6 +539,7 @@ Content-Type: application/json
 | `limit` | integer | 否 | 返回最大行数，默认 `500`，最大 `5000` |
 | `stream` | string | 否 | 过滤流类型：`stdout` \| `stderr` \| `system` |
 | `keyword` | string | 否 | 关键字过滤 |
+| `tail` | boolean | 否 | 为 `true` 时忽略 `from_seq`，返回日志末尾 `limit` 行（Phase 2.3 插件最近日志预览使用） |
 
 #### 响应参数（`data`）
 
@@ -481,6 +592,108 @@ Content-Type: application/json
   event: done
   data: {"step_id":"step_03","status":"SUCCEEDED","last_seq":128}
   ```
+
+---
+
+### 4.4 Phase 2.3：向 Orca Worker 发送人工指令 / 答复
+
+- **接口路径**：`POST /api/v1/runs/{run_id}/steps/{step_id}/orca-send`
+- **说明**：将人工指令或对等待中问题的答复中继给该 Step 对应的 Orca Worker。校验 Step 属于该 Run 且 `metrics` 中含 `orca_dispatch_id`（或存在待回复 `orca_wait_message_id`）；消息非空且不超过 10000 字符。调用 `orca orchestration` 时使用参数列表，禁止 shell 拼接。
+
+#### 请求参数（JSON Body）
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `message` | string | 是 | 非空指令/答复（1~10000 字符，纯空白会被拒绝） |
+| `subject` | string | 否 | 发送主题（默认 `ai-dev-flow 人工指令 · <run_id>`，最长 200） |
+| `message_id` | string | 否 | 指定回复的 Orca 消息 ID（优先使用 `orca orchestration reply --id <id>`） |
+| `use_reply` | boolean | 否 | 设为 `false` 可忽略 Step 自动记录的 `orca_wait_message_id`，直接使用 `send` |
+| `type` | string | 否 | 发送类型：`status` \| `dispatch` \| `question` \| `handoff` \| `escalation`，默认 `question` |
+| `interrupt` | boolean | 否 | 是否附加 `--interrupt` |
+| `delivery` | string | 否 | `queue` \| `immediate`（仅 `send` 生效） |
+| `environment` | string | 否 | 覆盖 Step 记录的 `orca_environment` |
+
+#### 中继行为
+
+1. 若存在 `message_id`（请求体显式指定，或 `metrics.orca_wait_message_id` 且 `use_reply != false`）：执行 `orca orchestration reply --id <id> --body <message> --environment <env> --json`（配置了 `caller_handle` 时附带 `--from`）。
+2. `reply` 失败或未提供消息 ID 时回退：`orca orchestration send --to dispatch:<orca_dispatch_id> --subject <subject> --body <message> --type <type> --task-id <id> --dispatch-id <id> [--interrupt] [--delivery ...] --json`；非 `local` 环境以 `--on <environment>` 指定远端已配对 Orca 服务器。
+3. 无论成功或失败，都会向该 Step 日志写入 `system` 记录，并在 `human_actions` 写入 `action="orca_send"` 的审计记录（`comment=message`，`payload` 含 `step_id`、`dispatch_id`、`method`、`reply_id`、`subject`、`message_type`、`environment`、`ok`、`returncode`、`reply_fallback` 或 `error`）。
+
+#### 响应参数（`data`）
+
+```json
+{
+  "run_id": "run_20261230_001",
+  "step_id": "step_0003",
+  "human_action_id": 12,
+  "ok": true,
+  "method": "reply",
+  "dispatch_id": "disp-123",
+  "task_id": "task-123",
+  "environment": "local",
+  "subject": "ai-dev-flow 人工指令 · run_20261230_001",
+  "message_type": "question",
+  "reply_id": "msg-1",
+  "reply_fallback": false,
+  "degraded": false,
+  "attempts": [{ "argv": ["orca", "orchestration", "reply", "..."], "returncode": 0, "ok": true }],
+  "result": { "...": "最后一次执行的命令记录" },
+  "command": ["orca", "orchestration", "reply", "..."]
+}
+```
+
+#### 错误码
+
+- `400 VALIDATION_ERROR`：`message` 为空/超长、`type` / `delivery` 非法、`environment` 非法
+- `404 NOT_FOUND`：Run 或 Step 不存在（或 Step 不属于该 Run）
+- `412 PRECONDITION_FAILED`：Step 未记录 Orca 会话（缺少 `orca_dispatch_id` 与待回复消息 ID）
+- `502 UPSTREAM_ERROR`：未找到 `orca` 可执行文件、CLI 超时、`reply` 与 `send` 均失败（`details.attempts` 返回真实执行信息）
+
+---
+
+### 4.5 Phase 2.3：在 Orca 中查看 / 聚焦 Step 会话
+
+- **接口路径**：`POST /api/v1/runs/{run_id}/steps/{step_id}/orca-open`
+- **说明**：优先使用 `orca terminal switch --terminal <orca_terminal_handle> --environment <env> --json` 定位该 Step 的 Orca Worker 终端；若 Step 未记录终端句柄但有 `orca_dispatch_id`，先只读调用 `orca orchestration worker-show` 刷新终端句柄。终端聚焦失败或不存在时优雅降级为按 3.6 打开对应 Run 的 Worktree（或 `mode=diff` 时打开 Diff），并返回真实执行记录。
+
+#### 请求参数（JSON Body，可选）
+
+| 字段 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `mode` | string | 否 | `auto` | `auto` \| `session`（优先聚焦 Worker 终端）\| `worktree` \| `diff` |
+| `file` | string | 否 | — | 降级打开时使用的相对文件路径（受 `worktree_path` 边界校验） |
+| `environment` | string | 否 | 取 Step 的 `orca_environment` | Orca 环境选择器 |
+
+#### 响应参数（`data`）
+
+```json
+{
+  "run_id": "run_20261230_001",
+  "step_id": "step_0003",
+  "dispatch_id": "disp-123",
+  "worker_show": { "argv": ["orca", "orchestration", "worker-show", "..."], "ok": true },
+  "ok": true,
+  "degraded": false,
+  "focused_terminal": true,
+  "terminal_handle": "term_abc",
+  "mode": "session",
+  "environment": "local",
+  "worktree_path": "/abs/path/data/worktrees/run_20261230_001",
+  "file": null,
+  "attempts": [{ "argv": ["orca", "terminal", "switch", "--terminal", "term_abc", "--environment", "local", "--json"], "returncode": 0, "ok": true }],
+  "result": { "...": "最后一次成功执行的命令记录" },
+  "command": ["orca", "terminal", "switch", "..."]
+}
+```
+
+降级成功时 `degraded=true`、`focused_terminal=false`，`fallback_reason` 说明终端聚焦失败原因，`attempts` 同时包含失败的 `terminal switch` 与降级打开命令。
+
+#### 错误码
+
+- `400 VALIDATION_ERROR`：`mode`、`file`、`environment` 非法
+- `404 NOT_FOUND`：Run 或 Step 不存在
+- `412 PRECONDITION_FAILED`：无可用会话且 Worktree 不存在
+- `502 UPSTREAM_ERROR`：未找到 `orca` 可执行文件、CLI 超时/执行失败（`details.attempts` 返回完整尝试记录）
 
 ---
 
@@ -578,6 +791,8 @@ Content-Type: application/json
 | `approve_merge` | `WAITING_HUMAN`、`AUTO_PASSED` |
 | `request_changes` | `WAITING_HUMAN`、`AUTO_PASSED` |
 | `reject` | `WAITING_DECOMPOSE_CONFIRM`、`WAITING_HUMAN`、`AUTO_PASSED`、`FAILED` |
+
+> 注：`human_actions` 中还会出现 `action="orca_send"`（Phase 2.3 的 Orca 人工指令发送审计记录，由 `orca-send` 接口写入，不属于 `/actions` 可提交动作）。
 
 #### 调用示例（打回修改）
 

@@ -79,6 +79,7 @@ export const ACTION_LABELS: Record<string, string> = {
   request_changes: "打回重做",
   reject: "拒绝关闭",
   proceed_next: "开始下一步",
+  orca_send: "向 Orca Worker 发送指令",
 };
 
 export const QUESTION_CATEGORY_LABELS: Record<QuestionCategory, string> = {

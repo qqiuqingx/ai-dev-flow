@@ -154,6 +154,32 @@ export function StageTimeline({
                         </span>
                         <span className="attempt-badge">尝试 #{step.attempt}</span>
                       </div>
+                      {(step.metrics?.orca_dispatch_id || step.metrics?.dispatch_id) && (
+                        <div className="stage-meta-row stage-orca-row">
+                          {step.metrics?.orca_waiting_on_human ? (
+                            <span
+                              className="badge tone-amber badge-compact orca-stage-badge"
+                              title={
+                                (typeof step.metrics.orca_wait_reason === "string" &&
+                                  step.metrics.orca_wait_reason) ||
+                                "Orca Worker 正在等待人工回复"
+                              }
+                            >
+                              <span className="orca-pulse-dot" /> Orca 等待人工回复
+                            </span>
+                          ) : (
+                            <span
+                              className="badge tone-blue badge-compact orca-stage-badge"
+                              title="该 Step 由 Orca Worker 执行"
+                            >
+                              Orca
+                              {step.metrics?.orca_worker_state
+                                ? ` · ${String(step.metrics.orca_worker_state)}`
+                                : ""}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {carried && (
                         <div className="carried-note">沿用第 {carried.iteration} 轮结果</div>
                       )}

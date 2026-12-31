@@ -244,7 +244,10 @@ async def list_runs(
     )
     return ok(
         {
-            "items": [serialize_run_summary(row) for row in rows],
+            "items": [
+                serialize_run_summary(row, steps=ctx.db.list_steps(row["id"]))
+                for row in rows
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,

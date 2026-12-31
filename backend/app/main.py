@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api import actions, analytics, config as config_api, groups, inputs, runs, steps
+from .api import actions, analytics, config as config_api, groups, inputs, orca, runs, steps
 from .config import AppConfig
 from .db.database import Database
 from .engine.log_store import LogStore
@@ -168,6 +168,7 @@ def create_app(
     app.include_router(inputs.router)
     app.include_router(runs.router)
     app.include_router(steps.router)
+    app.include_router(orca.router)
     app.include_router(actions.router)
     app.include_router(config_api.router)
     app.include_router(analytics.router)

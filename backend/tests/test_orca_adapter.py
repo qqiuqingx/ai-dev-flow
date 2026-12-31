@@ -119,6 +119,22 @@ def main():
         STATE.write_text(json.dumps(state), encoding="utf-8")
         return code
 
+    if args[:2] == ["worktree", "activate"]:
+        return emit(behavior.get("worktree_activate"), {{"ok": True, "result": {{"activated": True}}}})
+    if args[:2] == ["repo", "add"]:
+        return emit(
+            behavior.get("repo_add"),
+            {{"ok": True, "result": {{"repo": {{"path": flag_value(args, "--path")}}}}}},
+        )
+    if args[:2] == ["file", "open-changed"]:
+        return emit(behavior.get("file_open_changed"), {{"ok": True, "result": {{"opened": True}}}})
+    if args[:2] == ["file", "diff"]:
+        return emit(behavior.get("file_diff"), {{"ok": True, "result": {{"opened": True}}}})
+    if args[:2] == ["file", "open"]:
+        return emit(behavior.get("file_open"), {{"ok": True, "result": {{"opened": True}}}})
+    if args[:2] == ["terminal", "switch"]:
+        return emit(behavior.get("terminal_switch"), {{"ok": True, "result": {{"focus": {{"navigated": True}}}}}})
+
     if args and args[0] == "orchestration":
         command = args[1] if len(args) > 1 else ""
         if command == "worker-start":
@@ -170,6 +186,16 @@ def main():
             )
             STATE.write_text(json.dumps(state), encoding="utf-8")
             return code
+        if command == "send":
+            return emit(
+                behavior.get("worker_send"),
+                {{"ok": True, "result": {{"messages": [{{"id": "msg-default"}}]}}}},
+            )
+        if command == "reply":
+            return emit(
+                behavior.get("worker_reply"),
+                {{"ok": True, "result": {{"message": {{"id": flag_value(args, "--id")}}}}}},
+            )
 
     print(f"unsupported fake orca args: {{args}}", file=sys.stderr)
     return 2

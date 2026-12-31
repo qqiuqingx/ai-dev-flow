@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .base import AgentRunResult, BaseAgentAdapter
 from ..process_utils import terminate_process_group
@@ -239,20 +240,136 @@ def extract_result(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _payload_error_text(payload: Optional[Dict[str, Any]], stderr: str = "") -> str:
     parts: List[str] = []
-    if isinstance(payload, dict):
-        for key in ("message", "error", "detail"):
-            value = payload.get(key)
+
+    def _collect(container: Dict[str, Any], keys: Sequence[str]) -> None:
+        for key in keys:
+            value = container.get(key)
             if isinstance(value, str) and value.strip():
                 parts.append(value.strip())
+            elif isinstance(value, dict):
+                for sub_key in ("message", "detail", "reason", "error", "code"):
+                    nested = value.get(sub_key)
+                    if isinstance(nested, str) and nested.strip():
+                        parts.append(nested.strip())
+                        break
+
+    if isinstance(payload, dict):
+        _collect(payload, ("message", "error", "detail"))
         inner = payload.get("result")
         if isinstance(inner, dict):
-            for key in ("lastError", "message", "error", "detail"):
-                value = inner.get(key)
-                if isinstance(value, str) and value.strip():
-                    parts.append(value.strip())
+            _collect(inner, ("lastError", "message", "error", "detail"))
     if stderr.strip():
         parts.append(stderr.strip())
-    return "; ".join(parts) if parts else "orca 命令执行失败"
+    if parts:
+        deduped: List[str] = []
+        for part in parts:
+            if part not in deduped:
+                deduped.append(part)
+        return "; ".join(deduped)
+    return "orca 命令执行失败"
+
+
+def payload_error_text(payload: Optional[Dict[str, Any]], stderr: str = "") -> str:
+    """把 orca JSON 错误与 stderr 合并成可读错误文本（公开包装，供控制类接口复用）。"""
+    return _payload_error_text(payload, stderr)
+
+
+def _first_text(raw: Dict[str, Any], keys: Sequence[str]) -> str:
+    for key in keys:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            nested = value.get("question") or value.get("text") or value.get("message")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return ""
+
+
+def extract_wait_info(show_result: Dict[str, Any]) -> Dict[str, Any]:
+    """从 ``worker-show`` 结果中提取人工等待状态、原因、问题与终端句柄。
+
+    兼容精简视图的 ``waitingOnHuman``（布尔/字符串）与原始结构的
+    ``observation.agentWait``；无法判断时返回 waiting=False。
+    """
+    waiting = False
+    reason = ""
+    question = ""
+    message_id = ""
+    if not isinstance(show_result, dict):
+        show_result = {}
+
+    observation = show_result.get("observation")
+    agent_wait = observation.get("agentWait") if isinstance(observation, dict) else None
+    if isinstance(agent_wait, dict):
+        if agent_wait.get("reason") or agent_wait.get("source") or agent_wait.get("question"):
+            waiting = True
+        elif agent_wait:
+            waiting = True
+        reason = str(agent_wait.get("reason") or agent_wait.get("source") or "").strip()
+        question = _first_text(
+            agent_wait,
+            ("question", "prompt", "message", "text", "title", "detail", "summary"),
+        )
+        for key in ("messageId", "message_id", "messageID", "id"):
+            value = agent_wait.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                message_id = str(value).strip()
+                break
+    elif isinstance(agent_wait, str) and agent_wait.strip():
+        waiting = True
+        reason = agent_wait.strip()
+    elif agent_wait is True:
+        waiting = True
+
+    raw_wait = show_result.get("waitingOnHuman")
+    if isinstance(raw_wait, str):
+        lowered = raw_wait.strip().lower()
+        if lowered and lowered not in ("none", "unknown", "false", "null"):
+            waiting = True
+            if not reason:
+                reason = raw_wait.strip()
+    elif raw_wait is True:
+        waiting = True
+
+    if not question:
+        question = _first_text(
+            show_result,
+            ("wait_question", "pendingQuestion", "pending_question", "question"),
+        )
+    if not message_id:
+        for key in ("waitMessageId", "wait_message_id", "pendingMessageId", "messageId"):
+            value = show_result.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                message_id = str(value).strip()
+                break
+    if waiting and not reason:
+        reason = "interactive prompt"
+
+    terminal_handle = ""
+    terminal = show_result.get("terminal")
+    if isinstance(terminal, dict):
+        for key in ("handle", "terminalHandle", "terminal_handle", "id"):
+            value = terminal.get(key)
+            if isinstance(value, str) and value.strip():
+                terminal_handle = value.strip()
+                break
+    elif isinstance(terminal, str) and terminal.strip():
+        terminal_handle = terminal.strip()
+    if not terminal_handle:
+        for key in ("terminalHandle", "agentTerminalHandle", "terminal_handle"):
+            value = show_result.get(key)
+            if isinstance(value, str) and value.strip():
+                terminal_handle = value.strip()
+                break
+
+    return {
+        "waiting": waiting,
+        "reason": reason,
+        "question": question,
+        "message_id": message_id,
+        "terminal": terminal_handle,
+    }
 
 
 async def probe_orca_status(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -374,9 +491,36 @@ class OrcaAdapter(BaseAgentAdapter):
         log_sink: LogSink,
         timeout_sec: int = 1800,
         cancel_event: Optional[asyncio.Event] = None,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> AgentRunResult:
         if cancel_event is None:
             cancel_event = asyncio.Event()
+        emitted_metadata: Dict[str, Any] = {}
+        callback_warned = False
+
+        async def emit_metadata(update: Dict[str, Any]) -> None:
+            nonlocal callback_warned
+            if not isinstance(update, dict) or not update:
+                return
+            changed = False
+            for key, value in update.items():
+                if key not in emitted_metadata or emitted_metadata[key] != value:
+                    emitted_metadata[key] = value
+                    changed = True
+            if not changed or on_metadata_update is None:
+                return
+            try:
+                maybe = on_metadata_update(dict(emitted_metadata))
+                if inspect.isawaitable(maybe):
+                    await maybe
+            except Exception as exc:  # noqa: BLE001 - 元数据回调失败不能中断 worker
+                if not callback_warned:
+                    callback_warned = True
+                    log_sink.write(
+                        "system",
+                        f"Orca 元数据实时持久化回调失败（best-effort）: {exc}",
+                        "warning",
+                    )
         workspace = Path(workspace_dir)
         binary = locate_orca_bin(self.config)
         if not binary:
@@ -468,11 +612,29 @@ class OrcaAdapter(BaseAgentAdapter):
             f"dispatchId={dispatch_id} taskId={task_id} runId={run_id} workspace={workspace_id}",
             "info",
         )
+        start_wait = extract_wait_info(start_inner)
+        await emit_metadata(
+            self._metadata(
+                dispatch_id,
+                task_id,
+                run_id,
+                workspace_id,
+                environment=environment,
+                state=str(start_inner.get("state") or "") or None,
+                stage=str(start_inner.get("stage") or "") or None,
+                waiting_on_human=start_wait["waiting"],
+                wait_reason=start_wait["reason"],
+                wait_question=start_wait["question"],
+                wait_message_id=start_wait["message_id"],
+                terminal_handle=start_wait["terminal"],
+            )
+        )
 
         state = _PollState()
         settled_state: Optional[str] = None
         settled_stage: Optional[str] = None
         shown_result: Dict[str, Any] = {}
+        last_wait_info: Dict[str, Any] = dict(start_wait)
 
         while True:
             if cancel_event.is_set():
@@ -484,7 +646,15 @@ class OrcaAdapter(BaseAgentAdapter):
                     exit_code=-1,
                     message="cancelled",
                     cancelled=True,
-                    metadata=self._metadata(dispatch_id, task_id, run_id, workspace_id),
+                    metadata=self._metadata(
+                        dispatch_id,
+                        task_id,
+                        run_id,
+                        workspace_id,
+                        environment=environment,
+                        state="cancelled",
+                        **self._wait_kwargs(last_wait_info),
+                    ),
                 )
             if time.monotonic() >= deadline:
                 await self._stop_worker(binary, environment, dispatch_id, env, log_sink)
@@ -496,7 +666,15 @@ class OrcaAdapter(BaseAgentAdapter):
                     exit_code=124,
                     message=message,
                     timed_out=True,
-                    metadata=self._metadata(dispatch_id, task_id, run_id, workspace_id),
+                    metadata=self._metadata(
+                        dispatch_id,
+                        task_id,
+                        run_id,
+                        workspace_id,
+                        environment=environment,
+                        state="timed_out",
+                        **self._wait_kwargs(last_wait_info),
+                    ),
                 )
 
             await self._read_and_process(
@@ -510,6 +688,22 @@ class OrcaAdapter(BaseAgentAdapter):
                 state.warn_if_waiting_human(show_result, log_sink)
                 current_state = str(show_result.get("state") or "")
                 current_stage = str(show_result.get("stage") or "")
+                wait_info = extract_wait_info(show_result)
+                if not wait_info["terminal"] and last_wait_info.get("terminal"):
+                    wait_info["terminal"] = last_wait_info["terminal"]
+                last_wait_info = wait_info
+                await emit_metadata(
+                    self._metadata(
+                        dispatch_id,
+                        task_id,
+                        run_id,
+                        workspace_id,
+                        environment=environment,
+                        state=current_state or None,
+                        stage=current_stage or None,
+                        **self._wait_kwargs(wait_info),
+                    )
+                )
                 if current_stage == "settled" or current_state in SETTLED_WORKER_STATES:
                     settled_state = current_state
                     settled_stage = current_stage
@@ -546,8 +740,21 @@ class OrcaAdapter(BaseAgentAdapter):
             log_sink.write("system", f"Orca Worker 执行失败: {message}", "error")
             ok_flag = False
             exit_code = 1
-        metadata = self._metadata(dispatch_id, task_id, run_id, workspace_id)
+        final_wait = dict(last_wait_info)
+        if final_state in SETTLED_WORKER_STATES:
+            final_wait.update({"waiting": False, "reason": "", "question": "", "message_id": ""})
+        metadata = self._metadata(
+            dispatch_id,
+            task_id,
+            run_id,
+            workspace_id,
+            environment=environment,
+            state=final_state,
+            stage=settled_stage,
+            **self._wait_kwargs(final_wait),
+        )
         metadata.update({"state": final_state, "stage": settled_stage})
+        await emit_metadata(metadata)
         return AgentRunResult(
             ok=ok_flag,
             output_text="".join(state.output_chunks),
@@ -582,15 +789,56 @@ class OrcaAdapter(BaseAgentAdapter):
             configured = 0
         return configured if configured > 0 else 1800
 
-    def _metadata(
-        self, dispatch_id: str, task_id: str, run_id: str, workspace_id: str
-    ) -> Dict[str, Any]:
+    @staticmethod
+    def _wait_kwargs(wait_info: Dict[str, Any]) -> Dict[str, Any]:
+        info = wait_info or {}
         return {
+            "waiting_on_human": bool(info.get("waiting")),
+            "wait_reason": str(info.get("reason") or ""),
+            "wait_question": str(info.get("question") or ""),
+            "wait_message_id": str(info.get("message_id") or ""),
+            "terminal_handle": str(info.get("terminal") or ""),
+        }
+
+    def _metadata(
+        self,
+        dispatch_id: str,
+        task_id: str,
+        run_id: str,
+        workspace_id: str,
+        *,
+        environment: str = "local",
+        state: Optional[str] = None,
+        stage: Optional[str] = None,
+        waiting_on_human: bool = False,
+        wait_reason: str = "",
+        wait_question: str = "",
+        wait_message_id: str = "",
+        terminal_handle: str = "",
+    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any] = {
             "dispatch_id": dispatch_id,
             "task_id": task_id,
             "run_id": run_id,
             "workspace": workspace_id,
+            "orca_dispatch_id": dispatch_id,
+            "orca_task_id": task_id,
+            "orca_run_id": run_id,
+            "orca_workspace": workspace_id,
+            "orca_environment": environment,
+            "orca_waiting_on_human": bool(waiting_on_human),
+            "orca_wait_reason": str(wait_reason or ""),
+            "orca_wait_question": str(wait_question or ""),
+            "orca_wait_message_id": str(wait_message_id or ""),
+            "orca_terminal_handle": str(terminal_handle or ""),
         }
+        if state is not None:
+            metadata["state"] = state
+            metadata["orca_worker_state"] = state
+        if stage is not None:
+            metadata["stage"] = stage
+            metadata["orca_worker_stage"] = stage
+        return metadata
 
     # ------------------------------------------------------------------
     # Worktree 与 Spec

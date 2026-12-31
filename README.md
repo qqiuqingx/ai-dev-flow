@@ -13,6 +13,9 @@
 
 ```text
 ai-dev-flow/
+├── orca-plugin/               # Orca 右侧边栏 Panel 插件（trusted-worker + components，无构建步骤；详见 orca-plugin/README.md）
+│   ├── orca-plugin.json       # 插件 Manifest（orca plugin validate / check / test）
+│   └── src/                   # worker.ts（Node 后端代理）、panel.tsx（面板 UI）、protocol.ts、测试与 check 场景
 ├── frontend/                  # React + TypeScript + Vite Web 看板（构建产物输出到 frontend/dist）
 │   ├── src/
 │   │   ├── api/               # REST 客户端与 TypeScript 类型
@@ -38,18 +41,57 @@ ai-dev-flow/
 │   │   ├── gate.py            # 硬门禁 + 软评分引擎
 │   │   └── log_store.py       # JSONL 日志落盘、历史查询/分页、SSE 广播
 │   ├── adapters/
-│   │   ├── agents/            # CLIAdapter / OpenAICompatibleAdapter / Schema Guard
+│   │   ├── agents/            # CLIAdapter / OpenAICompatibleAdapter / OrcaAdapter / Schema Guard
+│   │   ├── orca_ops.py        # Phase 2.3：Orca CLI 控制操作（打开 Worktree/Diff、会话中继与聚焦）
 │   │   ├── inputs/            # ManualProvider / JiraProvider（只读 GET）
 │   │   ├── git_manager.py     # Worktree / 自动提交 / Diff / 本地合并 / 清理
 │   │   ├── verifier.py        # 验证命令执行器
 │   │   ├── notifiers/         # macOS / SMTP / Webhook
 │   │   └── process_utils.py   # 进程组终止
 │   ├── prompts/               # decompose / implement / review / repair 提示词
-│   └── api/                   # REST & SSE 路由
+│   └── api/                   # REST & SSE 路由（含 Phase 2.3 orca.py）
 ├── tests/                     # 自动化测试（真实 Git 临时仓库 + Mock CLI Agent）
 ├── requirements.txt
 └── pytest.ini
 ```
+
+## Orca 深度联动与侧边栏插件（Phase 2.3）
+
+### Run 详情页一键在 Orca 打开
+
+- 顶部操作区在存在 `worktree_path` 时提供「在 Orca 打开」（`mode=worktree`）与「在 Orca 查看 Diff」（`mode=diff`）按钮：
+  - 后端接口：`POST /api/v1/runs/{run_id}/open-in-orca`，支持可选 `mode` / `file` / `environment`，详见 `docs/api-contract.md` 3.6。
+  - Diff 模式调用 `orca file open-changed --mode diff --worktree path:<worktree> --focus`；指定 `file` 时调用 `orca file diff <file> ...` / `orca file open <file> ...`。
+  - `file` 仅允许 worktree 内部相对路径，严格校验越界与符号链接逃逸；所有 `orca` 调用使用参数列表（无 shell 拼接）并带超时保护。
+
+### Orca 实时会话中继
+
+- Orca 阶段执行时，`OrcaAdapter` 通过 `on_metadata_update` 立即把 `orca_dispatch_id`、`orca_task_id`、`orca_run_id`、`orca_workspace`、`orca_environment`、`orca_worker_state`、`orca_worker_stage`、`orca_waiting_on_human`、`orca_wait_reason`、`orca_wait_question`、`orca_terminal_handle` 实时写入 `run_steps.metrics`（仅状态变化时落库），Run 列表与详情同时聚合 `orca_session` 与 `orca_waiting_on_human`（向后兼容的增量字段）。
+- Run 详情页的 `OrcaSessionBar` 展示会话标识与状态；当 `orca_waiting_on_human=true` 时高亮「Orca Worker 等待人工回复」，支持：
+  - 输入指令并发送：`POST /api/v1/runs/{run_id}/steps/{step_id}/orca-send`（优先 `orca orchestration reply --id <msg>`，失败或没有消息 ID 时回退 `orca orchestration send --to dispatch:<id>`；记录到 Step 日志与 `human_actions` 审计，`action=orca_send`）；
+  - 「在 Orca 查看」：`POST /api/v1/runs/{run_id}/steps/{step_id}/orca-open`，优先 `orca terminal switch` 聚焦 Worker 会话，不可用时优雅降级打开该 Step 对应 Worktree/Diff 并返回真实执行信息。
+- `StageTimeline` 在步骤卡片上展示 Orca 运行徽标或「Orca 等待人工回复」警示标记。
+
+### Orca 右侧边栏插件
+
+`orca-plugin/` 提供可在 Orca 右侧边栏加载的 **ai-dev-flow Panel 插件**（`manifestVersion: 2`，`trusted-worker` + `components`，源码免构建）：
+
+- 流水线列表与状态筛选/关键字搜索；
+- 头部「待我介入」红点/角标计数（汇总 `WAITING_HUMAN`、`WAITING_DECOMPOSE_CONFIRM`、`WAITING_NEXT_STEP` 以及 `orca_waiting_on_human`）；
+- 点击流水线查看核心进度、阶段状态表、最近日志预览与 Orca 会话信息，并可一键在浏览器打开完整 Web 看板（`http://127.0.0.1:8000/runs/<run_id>`）；
+- 面板内「连接设置」配置后端地址（默认 `http://127.0.0.1:8000`）与 API Token（Token 存放于 Orca 加密 Secrets，后端地址同时可在 Orca Settings 中配置）。
+
+常用命令：
+
+```bash
+orca plugin validate ./orca-plugin
+orca plugin test ./orca-plugin
+orca plugin check ./orca-plugin
+orca plugin dev load ./orca-plugin     # 首次需要按提示 --approve <fingerprint>
+orca plugin open local.ai-dev-flow --panel ai-dev-flow
+```
+
+> 安全说明：插件 Worker 在 Node.js 中直接 `fetch` 本机后端并携带 `X-API-Token`，不带浏览器 `Origin`、Host 为本机地址，天然兼容现有 `backend/app/security.py` 的 Host/Origin/Content-Type/Token 校验；**无需放宽或绕过任何本地安全策略**。完整安装、配置与排障说明见 `orca-plugin/README.md`。
 
 ## 快速启动
 
@@ -103,7 +145,15 @@ cd backend
 
 测试使用隔离的临时数据目录与真实 `git init` 临时仓库；通过 `tests/mock_agent.py` 以真实 CLI 子进程方式执行，
 覆盖 CLIAdapter 子进程、日志落盘/SSE、Schema Guard 格式修正重试、Git Worktree/自动提交/Diff/本地合并/冲突中止、
-门禁规则、人工介入、重试与取消等完整后端链路。
+门禁规则、人工介入、重试与取消等完整后端链路，以及 Phase 2.3 的 Orca 一键打开、实时元数据回调与中继接口（`tests/test_orca_phase23.py`）。
+
+Orca 侧边栏插件测试（不依赖后端进程，使用 `orca/testing` 的 `mockHost` 与 stub fetch）：
+
+```bash
+orca plugin validate ./orca-plugin
+orca plugin test ./orca-plugin
+orca plugin check ./orca-plugin
+```
 
 ## 关键实现约定
 
@@ -133,6 +183,7 @@ cd backend
    - `orca-*` Profile 需在 Orca 终端或 Orca 会话中启动后端（环境携带 `ORCA_TERMINAL_HANDLE` 或 `ORCA_AGENT_SESSION_ID`），由 CLI 自动识别调用者身份；如需覆盖可在 `config.caller_handle` 显式指定，留空表示自动识别。
    - `POST /api/v1/runs` 省略 `auto_merge` 时继承全局 `settings.gate.default_auto_merge`；显式传入 `true` / `false` 可覆盖。
    - `rbw get --full` 多行凭证（首行密码 + `Username:`/`User:` 元数据行）与环境变量回退均已支持。
+   - Phase 2.3 Orca 控制接口复用 `backend/app/adapters/agents/orca.py` 的 `locate_orca_bin` / `run_orca_json` / `orca_cli_env`；`orca_bin` 优先从已配置的 Orca Agent Profile 读取，其次 `ORCA_CLI_COMMAND` / PATH / 默认 App 路径。Abort/超时、路径穿越校验与结构化错误见 `backend/app/adapters/orca_ops.py` 与 `docs/api-contract.md` 3.6 / 4.4 / 4.5。
 
 ## 安全说明
 

@@ -49,6 +49,10 @@ ACTION_TYPES = (
     "proceed_next",
 )
 EXECUTION_MODES = ("step_by_step", "pause_after_decompose", "auto")
+ORCA_OPEN_MODES = ("worktree", "diff")
+ORCA_STEP_OPEN_MODES = ("auto", "session", "worktree", "diff")
+ORCA_MESSAGE_TYPES = ("status", "dispatch", "question", "handoff", "escalation")
+ORCA_DELIVERY_MODES = ("queue", "immediate")
 ADAPTER_TYPES = ("cli", "openai_api", "orca")
 SEVERITY_LEVELS = ("blocker", "high", "medium", "low", "info")
 REQUIREMENT_COVERAGES = ("complete", "partial", "none")
@@ -404,6 +408,35 @@ class ActionRequest(BaseModel):
     extra_instruction: Optional[str] = Field(default=None, max_length=10000)
     run_remaining_auto: bool = False
     qa_answers: Optional[List[QuestionAnswerInput]] = None
+
+
+class OpenInOrcaRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Optional[str] = Field(default=None, max_length=32)
+    file: Optional[str] = Field(default=None, max_length=1000)
+    environment: Optional[str] = Field(default=None, max_length=128)
+
+
+class OrcaSendRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    message: str = Field(min_length=1, max_length=10000)
+    subject: Optional[str] = Field(default=None, max_length=200)
+    message_id: Optional[str] = Field(default=None, max_length=200)
+    type: Optional[str] = Field(default=None, max_length=32)
+    interrupt: bool = False
+    delivery: Optional[str] = Field(default=None, max_length=16)
+    environment: Optional[str] = Field(default=None, max_length=128)
+    use_reply: Optional[bool] = None
+
+
+class OrcaOpenRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Optional[str] = Field(default=None, max_length=32)
+    file: Optional[str] = Field(default=None, max_length=1000)
+    environment: Optional[str] = Field(default=None, max_length=128)
 
 
 class RetryStepRequest(BaseModel):

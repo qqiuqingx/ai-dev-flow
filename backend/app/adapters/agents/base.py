@@ -5,7 +5,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 if TYPE_CHECKING:
     from ...engine.log_store import LogSink
@@ -37,5 +37,10 @@ class BaseAgentAdapter(ABC):
         log_sink: LogSink,
         timeout_sec: int,
         cancel_event: asyncio.Event,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> AgentRunResult:
-        """执行一次 Agent 调用，实时写入 log_sink，返回结构化结果与元数据。"""
+        """执行一次 Agent 调用，实时写入 log_sink，返回结构化结果与元数据。
+
+        ``on_metadata_update`` 可选：适配器在执行过程中推送最新元数据快照（同步或异步
+        回调均可），用于在 step 结束前实时持久化到 run_steps.metrics。
+        """

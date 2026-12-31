@@ -1,0 +1,42 @@
+{
+  "manifestVersion": 2,
+  "id": "ai-dev-flow",
+  "name": "ai-dev-flow",
+  "version": "0.1.0",
+  "description": "在 Orca 右侧边栏查看 ai-dev-flow 流水线列表、待我介入红点计数、阶段进度、最近日志预览并打开完整 Web 看板。",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "ai-dev-flow",
+        "title": "ai-dev-flow",
+        "icon": "activity",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "backendUrl",
+        "title": "ai-dev-flow 后端地址",
+        "description": "本地 ai-dev-flow API / Web 看板地址（默认 http://127.0.0.1:8000）。",
+        "type": "string",
+        "default": "http://127.0.0.1:8000",
+        "placeholder": "http://127.0.0.1:8000"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}

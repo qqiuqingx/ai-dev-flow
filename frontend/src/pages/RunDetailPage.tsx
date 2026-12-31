@@ -6,6 +6,7 @@ import {
   describeError,
   getRun,
   listProfiles,
+  openInOrca,
   proceedNext,
   runReportUrl,
 } from "../api/client";
@@ -24,6 +25,7 @@ import {
   IconArrowLeft,
   IconCheck,
   IconDownload,
+  IconExternal,
   IconFile,
   IconLayers,
   IconShield,
@@ -33,6 +35,7 @@ import {
   IconTrash,
 } from "../components/Icons";
 import { LogTerminal } from "../components/LogTerminal";
+import { OrcaSessionBar } from "../components/OrcaSessionBar";
 import { ReviewGateTab } from "../components/ReviewGateTab";
 import { StageTimeline } from "../components/StageTimeline";
 import { StatusBadge } from "../components/StatusBadge";
@@ -69,6 +72,9 @@ export function RunDetailPage() {
   const [canceling, setCanceling] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [proceeding, setProceeding] = useState(false);
+  const [openingOrca, setOpeningOrca] = useState<"worktree" | "diff" | null>(
+    null,
+  );
   const [headerFeedback, setHeaderFeedback] = useState<HeaderFeedback | null>(null);
 
   const lastRunIterationRef = useRef<number | null>(null);
@@ -102,6 +108,7 @@ export function RunDetailPage() {
     setRetryTarget(null);
     setHeaderFeedback(null);
     setProceeding(false);
+    setOpeningOrca(null);
     lastRunIterationRef.current = null;
     userPickedStepRef.current = false;
     void loadRun(false);
@@ -215,6 +222,32 @@ export function RunDetailPage() {
     document.body.appendChild(link);
     link.click();
     link.remove();
+  };
+
+  const handleOpenInOrca = async (mode: "worktree" | "diff") => {
+    if (!run || openingOrca) return;
+    setHeaderFeedback(null);
+    setOpeningOrca(mode);
+    try {
+      const result = await openInOrca(run.id, { mode });
+      const suffix = result.degraded
+        ? "（已自动注册/降级打开该工作区）"
+        : "";
+      setHeaderFeedback({
+        kind: "success",
+        message:
+          mode === "diff"
+            ? `已在 Orca 以 Diff 模式打开变更文件${suffix}`
+            : `已在 Orca 打开 Worktree${suffix}`,
+      });
+    } catch (err) {
+      setHeaderFeedback({
+        kind: "error",
+        message: `在 Orca 打开失败：${describeError(err)}`,
+      });
+    } finally {
+      setOpeningOrca(null);
+    }
   };
 
   const handleCleanupWorktree = async () => {
@@ -366,6 +399,38 @@ export function RunDetailPage() {
                 ))}
               </select>
             </label>
+            {run.worktree_path && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleOpenInOrca("worktree")}
+                  disabled={openingOrca !== null}
+                  title="调用 orca CLI 在 Orca 中打开该 Run 的 Worktree 目录"
+                >
+                  {openingOrca === "worktree" ? (
+                    <IconSpinner size={14} />
+                  ) : (
+                    <IconExternal size={14} />
+                  )}
+                  在 Orca 打开
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleOpenInOrca("diff")}
+                  disabled={openingOrca !== null}
+                  title="调用 orca file open-changed --mode diff 在 Orca 中查看该 Run 的变更文件"
+                >
+                  {openingOrca === "diff" ? (
+                    <IconSpinner size={14} />
+                  ) : (
+                    <IconFile size={14} />
+                  )}
+                  在 Orca 查看 Diff
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn btn-secondary"
@@ -468,6 +533,13 @@ export function RunDetailPage() {
           />
         </div>
       </section>
+
+      <OrcaSessionBar
+        runId={run.id}
+        steps={run.steps}
+        selectedStepId={selectedStepId}
+        onRefresh={refreshRun}
+      />
 
       {showDecomposeConfirm && (
         <DecomposeConfirmBar

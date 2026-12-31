@@ -67,6 +67,7 @@ async def get_step_logs(
     limit: int = Query(default=500),
     stream: Optional[str] = Query(default=None),
     keyword: Optional[str] = Query(default=None),
+    tail: bool = Query(default=False),
 ):
     ctx = AppContext(request)
     step = _require_step(ctx, run_id, step_id)
@@ -79,14 +80,24 @@ async def get_step_logs(
             f"stream 只能是 {list(LOG_STREAMS)}", field="stream"
         )
     stream_filter = stream or None
-    result = ctx.log_store.read_lines(
-        run_id,
-        step_id,
-        from_seq=from_seq,
-        limit=limit,
-        stream=stream_filter,
-        keyword=keyword,
-    )
+    if tail:
+        # 最近日志预览：忽略 from_seq，返回末尾 limit 行（seq 仍为升序）。
+        result = ctx.log_store.read_tail(
+            run_id,
+            step_id,
+            limit=limit,
+            stream=stream_filter,
+            keyword=keyword,
+        )
+    else:
+        result = ctx.log_store.read_lines(
+            run_id,
+            step_id,
+            from_seq=from_seq,
+            limit=limit,
+            stream=stream_filter,
+            keyword=keyword,
+        )
     return ok(
         {
             "step_id": step_id,

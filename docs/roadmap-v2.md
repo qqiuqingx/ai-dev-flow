@@ -7,16 +7,21 @@
 
 ## 1. 演进总览与优先级
 
-| 阶段 | 主题 | 核心价值 | 依赖前置 | 建议优先级 |
-| --- | --- | --- | --- | --- |
-| **Phase 2.1** | 实跑调优与工程体验增强 | 补齐 CLI Agent 实时过程日志、逐步手动推进控制、提升拆解/审查准确率 | v1 跑过 3~5 个真实需求 | P0（最高） |
-| **Phase 2.2** | 远程 PR 与自动合并（Bitbucket Server） | 从“本地分支合并”升级为完整的内网 PR 协同与门禁合入 | Bitbucket HTTP Access Token + 目标集成分支策略 | P1 |
-| **Phase 2.3** | Orca 深度联动与插件化 | 看板与 Orca 桌面/移动端双向无缝衔接 | `OrcaAdapter` 真机实跑稳定 | P1 |
-| **Phase 2.4** | 下游发布/Jira 闭环与团队化部署 | 合并后自动部署测试环境、多成员共用与邮件审批 | 内网 Linux 部署机、SMTP/企微凭证 | P2 |
+| 阶段 | 主题 | 核心价值 | 依赖前置 | 建议优先级 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| **Phase 2.1** | 实跑调优与工程体验增强 | 补齐 CLI Agent 实时过程日志、逐步手动推进控制、提升拆解/审查准确率 | v1 跑过 3~5 个真实需求 | P0（最高） | ✅ 已完成 |
+| **Phase 2.2** | 远程 PR 与自动合并（Bitbucket Server） | 从“本地分支合并”升级为完整的内网 PR 协同与门禁合入 | Bitbucket HTTP Access Token + 目标集成分支策略 | P1 | ⏳ 未开始 |
+| **Phase 2.3** | Orca 深度联动与插件化 | 看板与 Orca 桌面/移动端双向无缝衔接 | `OrcaAdapter` 真机实跑稳定 | P1 | ✅ 已完成 |
+| **Phase 2.4** | 下游发布/Jira 闭环与团队化部署 | 合并后自动部署测试环境、多成员共用与邮件审批 | 内网 Linux 部署机、SMTP/企微凭证 | P2 | ⏳ 未开始 |
 
 ---
 
-## 2. Phase 2.1：实跑调优与工程体验增强
+## 2. Phase 2.1：实跑调优与工程体验增强（✅ 已完成）
+
+> **完成状态**：已落地实现并纳入自动化测试（`backend/tests/test_cli_streaming.py`、`test_step_by_step.py`、`test_prompts_and_report.py`、`test_decompose_qa.py` 等）。
+> - CLI Agent 实时事件流（`agy-stream-json` / `claude-stream-json` / `codex-jsonl`）、大管道安全分块、启动日志 Prompt 脱敏；
+> - 逐步手动推进模式（`execution_mode=step_by_step` / `WAITING_NEXT_STEP` / `proceed_next`）、前端「下一步推进栏」；
+> - 仓库级 `repo_guidelines` / `review_checklist` 与全局 Prompt 模板、审查质量趋势统计、多仓库 `RunGroup`。
 
 基于真实业务仓库（如 `demo-service`、`order-service`、`web-portal` 等）试跑后，优先打磨“准度”和“顺手度”：
 
@@ -114,16 +119,25 @@ fetch_input → decompose → implement → verify_diff → [create_pr (可选)]
 
 ---
 
-## 4. Phase 2.3：Orca 深度联动与插件化
+## 4. Phase 2.3：Orca 深度联动与插件化（✅ 已完成）
+
+> **完成状态**：2026-12-30 已完整落地并入自动化测试：
+> - 后端一键打开：`POST /api/v1/runs/{run_id}/open-in-orca`（`worktree` / `diff` 模式、可选相对文件、环境选择、路径穿越校验、超时保护、结构化错误）；
+> - 实时会话元数据与中继：`OrcaAdapter` 通过 `on_metadata_update` 立即持久化 `orca_dispatch_id` / `orca_task_id` / `orca_run_id` / `orca_workspace` / `orca_environment` / `orca_worker_state` / `orca_worker_stage` / `orca_waiting_on_human` / `orca_wait_reason` / `orca_wait_question` 到 `run_steps.metrics`（仅状态变化时落库），并提供 `POST /api/v1/runs/{run_id}/steps/{step_id}/orca-send`（`orca orchestration reply` 优先、失败回退 `send`，写入 step 日志与 `human_actions` 审计）与 `POST /api/v1/runs/{run_id}/steps/{step_id}/orca-open`（`orca terminal switch` 聚焦，失败优雅降级打开 Worktree/Diff）；
+> - 前端看板：Run 详情页顶部「在 Orca 打开」「在 Orca 查看 Diff」按钮、`OrcaSessionBar`（会话标识 / 等待人工提示条 / 发送指令输入框 / 在 Orca 查看按钮）、`StageTimeline` Orca 状态徽标；
+> - Orca 侧边栏插件：`orca-plugin/`（`trusted-worker` + `components`），流水线列表与状态筛选、待我介入红点计数、详情与阶段状态/最近日志预览、连接设置（后端地址 + 加密 Secrets API Token）与完整 Web 看板入口，已通过 `orca plugin validate` / `check` / `test`；
+> - 文档：`docs/api-contract.md` 已补充接口契约与 `metrics` 字段说明，`README.md` 与 `orca-plugin/README.md` 已补充使用说明。
+>
+> **安全说明**：插件 Worker 以 Node.js `fetch` + `X-API-Token` 访问本机后端（无浏览器 `Origin`），无需放宽 `backend/app/security.py` 的 Host/Origin/Token 校验；所有 `orca` 子进程调用均使用参数列表，禁止 shell 拼接。
 
 v1 已通过 `OrcaAdapter`（`adapter_type = "orca"`）接入 Orca 编排执行，后续可进一步增强交互体验：
 
-1. **详情页一键在 Orca 打开**：
-   - 后端提供 `POST /api/v1/runs/{run_id}/open-in-orca`：调用 `orca` CLI 打开该 Run 的 Worktree 目录或以 Diff 模式打开变更文件（`orca file open-changed --mode diff`），人工需要接管改代码时一步直达。
-2. **Orca 实时会话跳转与中继**：
-   - 在 `run_steps.metrics` 中持久化 `orca_dispatch_id` / `orca_run_id`，看板上展示 Orca 会话标识；当 `worker-show` 检测到 `waitingOnHuman` 时，看板支持直接向该 Orca worker 回复指令（`orca orchestration send`）或一键跳转到 Orca 对话。
-3. **Orca 侧边栏插件（`orca plugin`）**：
-   - 将现有 `frontend` 封装为轻量 Orca Panel 插件，直接在 Orca 客户端内查看流水线列表、日志终端和待我介入的红点，减少窗口切换。
+1. **详情页一键在 Orca 打开（✅）**：
+   - 后端提供 `POST /api/v1/runs/{run_id}/open-in-orca`：调用 `orca worktree activate --worktree path:<worktree>` 打开该 Run 的 Worktree 目录（未注册时自动 `orca repo add` 后重试）或以 Diff 模式打开变更文件（`orca file open-changed --mode diff`；指定 `file` 时用 `orca file diff` / `orca file open`），人工需要接管改代码时一步直达。
+2. **Orca 实时会话跳转与中继（✅）**：
+   - 在 `run_steps.metrics` 中实时持久化 `orca_dispatch_id` / `orca_task_id` / `orca_run_id` / `orca_workspace` / `orca_environment` / `orca_worker_state` / `orca_worker_stage` / `orca_waiting_on_human` / `orca_wait_reason` / `orca_wait_question` / `orca_terminal_handle`，看板上展示 Orca 会话标识；当 `worker-show` 检测到 `waitingOnHuman` 时，看板支持通过 `orca orchestration reply` / `send` 向该 worker 发送人工指令或答复，以及用 `orca terminal switch` 一键聚焦到该会话（失败时优雅降级打开工作区）。
+3. **Orca 侧边栏插件（`orca plugin`）（✅）**：
+   - 在仓库根目录新增 `orca-plugin/`（`trusted-worker` + `components` 面板，无构建步骤）：流水线列表与状态筛选、待我介入红点计数（汇总 `WAITING_HUMAN` / `WAITING_DECOMPOSE_CONFIRM` / `WAITING_NEXT_STEP` / `orca_waiting_on_human`）、核心进度与阶段状态、最近日志预览、连接配置（后端地址 + Orca Secrets API Token）以及一键打开完整 Web 看板。
 
 ---
 

@@ -9,6 +9,9 @@ import type {
   GateDecision,
   LogsResponse,
   MyJiraIssuesResponse,
+  OrcaOpenResponse,
+  OrcaOpenStepResponse,
+  OrcaSendResponse,
   Paginated,
   QualityAnalytics,
   QuestionAnswerInput,
@@ -201,6 +204,62 @@ export const cleanupWorktree = (runId: string) =>
   request<{ run_id: string; cleaned: boolean }>(
     `/runs/${encodeURIComponent(runId)}/worktree`,
     { method: "DELETE" },
+  );
+
+export interface OpenInOrcaPayload {
+  mode?: "worktree" | "diff";
+  file?: string;
+  environment?: string;
+}
+
+export const openInOrca = (
+  runId: string,
+  payload: OpenInOrcaPayload = {},
+) =>
+  request<OrcaOpenResponse>(
+    `/runs/${encodeURIComponent(runId)}/open-in-orca`,
+    jsonBody(payload),
+  );
+
+export interface OrcaSendPayload {
+  message: string;
+  subject?: string;
+  message_id?: string;
+  type?: "status" | "dispatch" | "question" | "handoff" | "escalation";
+  interrupt?: boolean;
+  delivery?: "queue" | "immediate";
+  environment?: string;
+  use_reply?: boolean;
+}
+
+export const sendOrcaMessage = (
+  runId: string,
+  stepId: string,
+  payload: OrcaSendPayload,
+) =>
+  request<OrcaSendResponse>(
+    `/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(
+      stepId,
+    )}/orca-send`,
+    jsonBody(payload),
+  );
+
+export interface OrcaOpenStepPayload {
+  mode?: "auto" | "session" | "worktree" | "diff";
+  file?: string;
+  environment?: string;
+}
+
+export const openOrcaStep = (
+  runId: string,
+  stepId: string,
+  payload: OrcaOpenStepPayload = {},
+) =>
+  request<OrcaOpenStepResponse>(
+    `/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(
+      stepId,
+    )}/orca-open`,
+    jsonBody(payload),
   );
 
 export const getArtifact = <T>(

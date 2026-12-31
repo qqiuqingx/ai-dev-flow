@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..adapters import git_manager
 from ..adapters.agents import (
@@ -451,6 +451,33 @@ class Orchestrator:
         self.db.update_run(run_id, current_stage=stage)
         started = time.monotonic()
         metrics: Dict[str, Any] = {}
+        live_metrics: Dict[str, Any] = {}
+
+        def _on_metadata_update(update: Dict[str, Any]) -> None:
+            if not isinstance(update, dict) or not update:
+                return
+            merged = {**live_metrics, **update}
+            if merged == live_metrics:
+                return
+            live_metrics.clear()
+            live_metrics.update(merged)
+            try:
+                # 只持久化实时元数据，不覆盖既有 output / status 字段。
+                self.db.update_step(step_id, metrics=dict(live_metrics))
+            except Exception as persist_exc:  # noqa: BLE001 - 元数据持久化 best-effort
+                writer.write(
+                    "system",
+                    f"Orca 实时元数据持久化失败（best-effort）: {persist_exc}",
+                    "warning",
+                )
+
+        def _final_metrics(value: Any) -> Dict[str, Any]:
+            merged: Dict[str, Any] = dict(live_metrics)
+            if isinstance(value, dict):
+                merged.update(value)
+            merged["duration_ms"] = int((time.monotonic() - started) * 1000)
+            return merged
+
         try:
             if cancel_event.is_set():
                 raise StepCancelled()
@@ -465,9 +492,9 @@ class Orchestrator:
                 cancel_event=cancel_event,
                 agent_profile_id=agent_profile_id,
                 extra_instruction=extra_instruction,
+                on_metadata_update=_on_metadata_update,
             )
-            metrics = dict(metrics or {})
-            metrics["duration_ms"] = int((time.monotonic() - started) * 1000)
+            metrics = _final_metrics(metrics)
             self.db.update_step(
                 step_id,
                 status="SUCCEEDED",
@@ -480,8 +507,7 @@ class Orchestrator:
             writer.finish("SUCCEEDED")
             return {"output": output, "metrics": metrics}
         except StepCancelled:
-            metrics = dict(metrics or {})
-            metrics["duration_ms"] = int((time.monotonic() - started) * 1000)
+            metrics = _final_metrics(None)
             self.db.update_step(
                 step_id,
                 status="CANCELLED",
@@ -493,9 +519,7 @@ class Orchestrator:
             writer.finish("CANCELLED")
             raise
         except StepFailed as exc:
-            merged_metrics = dict(metrics or {})
-            merged_metrics.update(exc.metrics or {})
-            merged_metrics["duration_ms"] = int((time.monotonic() - started) * 1000)
+            merged_metrics = _final_metrics(exc.metrics or {})
             self.db.update_step(
                 step_id,
                 status="FAILED",
@@ -509,8 +533,7 @@ class Orchestrator:
             exc.metrics = merged_metrics
             raise
         except asyncio.CancelledError:
-            metrics = dict(metrics or {})
-            metrics["duration_ms"] = int((time.monotonic() - started) * 1000)
+            metrics = _final_metrics(None)
             self.db.update_step(
                 step_id,
                 status="CANCELLED",
@@ -523,8 +546,7 @@ class Orchestrator:
             raise
         except Exception as exc:
             message = f"阶段 {stage} 执行异常: {exc.__class__.__name__}: {exc}"
-            metrics = dict(metrics or {})
-            metrics["duration_ms"] = int((time.monotonic() - started) * 1000)
+            metrics = _final_metrics(None)
             self.db.update_step(
                 step_id,
                 status="FAILED",
@@ -555,6 +577,7 @@ class Orchestrator:
         cancel_event: asyncio.Event,
         agent_profile_id: Optional[str],
         extra_instruction: Optional[str],
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if stage == "fetch_input":
             return await self._stage_fetch_input(run_id, repo, run, writer, settings)
@@ -569,6 +592,7 @@ class Orchestrator:
                 cancel_event,
                 extra_instruction,
                 guidelines=guidelines,
+                on_metadata_update=on_metadata_update,
             )
         if stage == "implement":
             return await self._stage_implement(
@@ -580,6 +604,7 @@ class Orchestrator:
                 cancel_event,
                 extra_instruction,
                 guidelines=guidelines,
+                on_metadata_update=on_metadata_update,
             )
         if stage == "verify_diff":
             return await self._stage_verify_diff(run_id, repo, run, writer, settings, cancel_event)
@@ -594,6 +619,7 @@ class Orchestrator:
                 extra_instruction,
                 guidelines=guidelines,
                 review_checklist=self._merged_review_checklist(repo, settings),
+                on_metadata_update=on_metadata_update,
             )
         if stage == "gate_eval":
             return await self._stage_gate_eval(run_id, repo, run, writer, iteration, settings)
@@ -740,6 +766,21 @@ class Orchestrator:
         except (TypeError, ValueError):
             return default
 
+    @staticmethod
+    def _agent_metrics(result: Any) -> Dict[str, Any]:
+        """把 AgentRunResult 的 exit_code/tokens 与协议元数据合并为 step metrics。"""
+        metrics: Dict[str, Any] = {
+            "exit_code": getattr(result, "exit_code", None),
+            "tokens": getattr(result, "tokens", None),
+        }
+        metadata = getattr(result, "metadata", None)
+        if isinstance(metadata, dict):
+            for key, value in metadata.items():
+                if key in ("exit_code", "tokens", "duration_ms"):
+                    continue
+                metrics[key] = value
+        return metrics
+
     async def _run_structured_agent(
         self,
         *,
@@ -753,6 +794,7 @@ class Orchestrator:
         writer: StepLogWriter,
         timeout_sec: int,
         cancel_event: asyncio.Event,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Tuple[Any, AgentRunResult]:
         clear_step_output_file(workspace)
         result = await adapter.run(
@@ -762,13 +804,14 @@ class Orchestrator:
             log_sink=writer,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            on_metadata_update=on_metadata_update,
         )
         if result.cancelled or cancel_event.is_set():
             raise StepCancelled()
         if not result.ok:
             raise StepFailed(
                 f"Agent({profile_id}) 执行失败: {result.message}",
-                metrics={"exit_code": result.exit_code, "tokens": result.tokens},
+                metrics=self._agent_metrics(result),
             )
         data, error = parse_structured_output(workspace, result.output_text, model_cls)
         if data is not None:
@@ -788,24 +831,25 @@ class Orchestrator:
             log_sink=writer,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            on_metadata_update=on_metadata_update,
         )
         if repair_result.cancelled or cancel_event.is_set():
             raise StepCancelled()
         if not repair_result.ok:
             raise StepFailed(
                 f"Agent({profile_id}) 格式修正重试失败: {repair_result.message}",
-                metrics={"exit_code": repair_result.exit_code, "tokens": repair_result.tokens},
+                metrics=self._agent_metrics(repair_result),
             )
         data2, error2 = parse_structured_output(
             workspace, repair_result.output_text, model_cls
         )
         if data2 is None:
+            failed_metrics = self._agent_metrics(repair_result)
+            if not failed_metrics.get("tokens") and result.tokens:
+                failed_metrics["tokens"] = result.tokens
             raise StepFailed(
                 f"Agent 输出 JSON 校验失败（已重试 1 次）: {truncate(error2, 1000)}",
-                metrics={
-                    "exit_code": repair_result.exit_code,
-                    "tokens": repair_result.tokens or result.tokens,
-                },
+                metrics=failed_metrics,
             )
         writer.write("system", "格式修正重试成功", "info")
         return data2, repair_result
@@ -820,6 +864,7 @@ class Orchestrator:
         cancel_event: asyncio.Event,
         extra_instruction: Optional[str],
         guidelines: Optional[str] = None,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("decompose", agent_profile_id, run)
@@ -876,9 +921,10 @@ class Orchestrator:
             writer=writer,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            on_metadata_update=on_metadata_update,
         )
         output = data.model_dump()
-        metrics = {"exit_code": result.exit_code, "tokens": result.tokens}
+        metrics = self._agent_metrics(result)
         writer.write(
             "system",
             f"拆解完成: 子任务 {len(output.get('subtasks', []))} 个，预计涉及文件 {len(output.get('affected_files', []))} 个",
@@ -896,6 +942,7 @@ class Orchestrator:
         cancel_event: asyncio.Event,
         extra_instruction: Optional[str],
         guidelines: Optional[str] = None,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("implement", agent_profile_id, run)
@@ -947,13 +994,14 @@ class Orchestrator:
             log_sink=writer,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            on_metadata_update=on_metadata_update,
         )
         if result.cancelled or cancel_event.is_set():
             raise StepCancelled()
         if not result.ok:
             raise StepFailed(
                 f"Agent({profile_id}) 执行失败: {result.message}",
-                metrics={"exit_code": result.exit_code, "tokens": result.tokens},
+                metrics=self._agent_metrics(result),
             )
         summary_model, _err = parse_structured_output(workspace, result.output_text, ImplementSummary)
         summary_model = summary_model or ImplementSummary(summary=f"Implemented by {profile_id}")
@@ -968,7 +1016,8 @@ class Orchestrator:
                 iteration,
             )
         except git_manager.GitError as exc:
-            raise StepFailed(f"代码提交失败: {exc}", metrics={"exit_code": result.exit_code})
+            failed_metrics = self._agent_metrics(result)
+            raise StepFailed(f"代码提交失败: {exc}", metrics=failed_metrics)
         output = {
             "summary": summary_model.summary or f"Implemented by {profile_id}",
             "notes": summary_model.notes,
@@ -984,7 +1033,7 @@ class Orchestrator:
             f"实现完成: 提交数 {len(output['commits'])}，自动提交={output['auto_committed']}",
             "info",
         )
-        return output, {"exit_code": result.exit_code, "tokens": result.tokens}
+        return output, self._agent_metrics(result)
 
     async def _stage_verify_diff(
         self,
@@ -1074,6 +1123,7 @@ class Orchestrator:
         extra_instruction: Optional[str],
         guidelines: Optional[str] = None,
         review_checklist: Optional[List[str]] = None,
+        on_metadata_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         workspace = self._require_workspace(run)
         profile_id, profile = self._resolve_agent("review", agent_profile_id, run)
@@ -1123,6 +1173,7 @@ class Orchestrator:
             writer=writer,
             timeout_sec=timeout_sec,
             cancel_event=cancel_event,
+            on_metadata_update=on_metadata_update,
         )
         head_after = await asyncio.to_thread(git_manager.get_head_commit, workspace)
         dirty_after = set(
@@ -1142,7 +1193,7 @@ class Orchestrator:
         output = data.model_dump()
         output["reviewed_commit"] = head_before
         self.db.update_run(run_id, risk_score=output.get("risk_score"))
-        metrics = {"exit_code": result.exit_code, "tokens": result.tokens}
+        metrics = self._agent_metrics(result)
         writer.write(
             "system",
             f"审查完成: risk_score={output.get('risk_score')}，疑问数={len(output.get('questions', []))}，审查提交={head_before}",
